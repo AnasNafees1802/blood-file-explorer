@@ -1,0 +1,244 @@
+/// Finding: narrow by letter keys, confirm in the text itself, then rank.
+namespace bfe.query
+
+pub struct Query {
+    pub terms: Vec<bfe.text.Needle>
+    pub ext: str
+    pub folder: Vec<u8>
+}
+
+/// Words must all appear in a file, in its text or its path. `"quoted words"` stay together,
+/// `ext:pdf` keeps one file type and `in:folder` one part of the path.
+pub fn parse(q: str) -> Query {
+    let words: Vec<Vec<u8>> = []
+    let w: Vec<u8> = []
+    let quoted = false
+    for b in std.bytes.of_str(q) {
+        if b == '"' {
+            quoted = !quoted
+        } else if (b == ' ' || b == '\t') && !quoted {
+            if w.len() > 0 { words.push(w.clone()) }
+            w.clear()
+        } else if w.len() < bfe.text.MAX_TERM && b != 0 {
+            w.push(b)
+        }
+    }
+    if w.len() > 0 { words.push(w.clone()) }
+    let out = Query { terms: [], ext: "", folder: [] }
+    for x in words {
+        let s = std.text.from_utf8_lossy(bfe.text.folded(x))
+        if s.starts_with("ext:") && s.len() > 4 {
+            out.ext = s[4..s.len()].clone()
+        } else if s.starts_with("in:") && s.len() > 3 {
+            out.folder = std.bytes.of_str(s[3..s.len()])
+        } else if out.terms.len() < 8 {
+            out.terms.push(bfe.text.needle(x))
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Found {
+    pub score: i64
+    pub shard: u64
+    pub file: u64
+    pub count: u64
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+pub struct Part {
+    pub files: u64
+    pub matches: u64
+    pub top: Vec<Found>
+}
+
+@inline(always)
+fn total(d: [u8], h: bfe.shard.Head, k: u64) -> u64 { std.bytes.load_u32_le(d, h.keys + k * 4).to_u64() }
+
+/// The segments that may hold `n`: those listed under all of its letter keys. A single letter has
+/// no key: alone it finds names only, and beside other words it may be anywhere.
+fn candidates(d: [u8], h: bfe.shard.Head, n: bfe.text.Needle, alone: bool) -> Vec<bool> {
+    let t = n.bytes.view_of()
+    let out: Vec<bool> = Vec.filled<bool>(h.segs, t.len() == 1 && !alone)
+    if t.len() < 2 { return out }
+    if t.len() == 2 {
+        let k = bfe.text.key(t[0], t[1], 0)
+        for i in total(d, h, k)..total(d, h, k + 64) { out[std.bytes.load_u16_le(d, h.post + i * 2).to_u64()] = true }
+        return out
+    }
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..t.len() - 2 {
+        let k = bfe.text.key(t[i], t[i + 1], t[i + 2])
+        keys.push((total(d, h, k + 1) - total(d, h, k), k))
+    }
+    keys.sort()
+    if keys[0].0 == 0 { return out }
+    let seen: Vec<u8> = Vec.filled<u8>(h.segs, 0)
+    let used: u8 = 0
+    let last: u64 = bfe.text.KEYS
+    for x in keys {
+        // The rarest keys do nearly all the narrowing; the rest would cost more than they save.
+        if x.1 != last && used < 6 {
+            last = x.1
+            let from = total(d, h, x.1)
+            for i in from..from + x.0 {
+                let s = std.bytes.load_u16_le(d, h.post + i * 2).to_u64()
+                if seen[s] == used { seen[s] = used + 1 }
+            }
+            used += 1
+        }
+    }
+    for s in 0..h.segs { out[s] = seen[s] == used }
+    out
+}
+
+/// Which files have `n` in their path: 1 for a folder, 2 for the name, 3 for the name's start, 4 for all of it.
+fn in_paths(d: [u8], h: bfe.shard.Head, n: bfe.text.Needle) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(h.files, 0)
+    let len = n.bytes.len()
+    for f in 0..h.files {
+        let r = bfe.shard.row(d, h, f)
+        let end = r.path + r.path_len
+        let hit = bfe.text.no_hits()
+        bfe.text.scan(d, r.path, end, end, n, mut hit)
+        if hit.count > 0 {
+            let name = end
+            while name > r.path && d[name - 1] != '/' { name -= 1 }
+            let best: u8 = 1
+            let deep = bfe.text.no_hits()
+            bfe.text.scan(d, name, end, end, n, mut deep)
+            if deep.count > 0 {
+                best = 2
+                if deep.a == name { best = if deep.a + len == end || d[deep.a + len] == '.' { 4 } else { 3 } }
+            }
+            out[f] = best
+        }
+    }
+    out
+}
+
+fn better(a: Found, b: Found) -> bool { a.score > b.score || (a.score == b.score && (a.shard < b.shard || (a.shard == b.shard && a.file < b.file))) }
+
+/// Keeps `top` sorted, best first, and at most `keep` long.
+pub fn place(mut top: Vec<Found>, x: Found, keep: u64) {
+    if top.len() == keep {
+        if keep == 0 || !better(x, top[keep - 1]) { return }
+        top.truncate(keep - 1)
+    }
+    top.push(x)
+    let i = top.len() - 1
+    while i > 0 && better(top[i], top[i - 1]) {
+        top.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+const PROSE: str = " md txt docx xlsx pptx csv rtf org tex "
+const NOISE: str = " map lock log svg min json xml "
+
+fn worth(path: str, time: i64, now: i64) -> i64 {
+    let s: i64 = 0
+    let e = " ${bfe.shard.ext(path)} "
+    if PROSE.contains(e) { s += 25 }
+    if NOISE.contains(e) { s -= 25 }
+    if path.contains(".min.") { s -= 60 }
+    let days = (now - time) / 86_400_000_000_000
+    if days < 7 { s += 50 } else if days < 31 { s += 30 } else if days < 365 { s += 10 }
+    for b in std.bytes.of_str(path) {
+        if b == '/' { s -= 3 }
+    }
+    s
+}
+
+/// Searches one shard. `dead` marks files that have changed or gone since it was built.
+pub fn search(d: [u8], shard: u64, dead: [bool], q: Query, keep: u64, now: i64) -> Part {
+    let out = Part { files: 0, matches: 0, top: [] }
+    let .Some(h) = bfe.shard.head(d) else { return out }
+    let n = q.terms.len()
+    if n == 0 { return out }
+    let names: Vec<Vec<u8>> = []
+    let segs: Vec<Vec<bool>> = []
+    // How many terms each file may still satisfy.
+    let may: Vec<u8> = Vec.filled<u8>(h.files, 0)
+    for t in 0..n {
+        let p = in_paths(d, h, q.terms[t])
+        let c = candidates(d, h, q.terms[t], n == 1)
+        for f in 0..h.files {
+            if p[f] > 0 && may[f].to_u64() == t { may[f] += 1 }
+        }
+        for s in 0..h.segs {
+            if c[s] {
+                let f = std.bytes.load_u32_le(d, h.owner + s * 4).to_u64()
+                if may[f].to_u64() == t { may[f] += 1 }
+            }
+        }
+        names.push(move p)
+        segs.push(move c)
+    }
+    for f in 0..h.files {
+        if may[f].to_u64() == n && !dead[f] {
+            let r = bfe.shard.row(d, h, f)
+            let path = bfe.shard.path(d, r)
+            let ok = (q.ext.is_empty() || bfe.shard.ext(path) == q.ext) && (q.folder.len() == 0 || inside(path, q.folder))
+            let fewest: u64 = 0
+            let x = Found { score: 0, shard, file: f, count: 0, a: 0, b: 0, c: 0 }
+            for t in 0..n {
+                if ok {
+                    let hit = bfe.text.no_hits()
+                    let count = (r.len + bfe.shard.SEG - 1) / bfe.shard.SEG
+                    for s in 0..count {
+                        if segs[t][r.seg + s] {
+                            let from = r.text + s * bfe.shard.SEG
+                            bfe.text.scan(d, from, from + bfe.shard.SEG, r.text + r.len, q.terms[t], mut hit)
+                        }
+                    }
+                    let name = names[t][f]
+                    if hit.count == 0 && name == 0 { ok = false }
+                    x.count += hit.count
+                    // Show the lines with the rarest word: they say most about why this file is here.
+                    if hit.count > 0 && (fewest == 0 || hit.count < fewest) {
+                        fewest = hit.count
+                        x.a = hit.a
+                        x.b = hit.b
+                        x.c = hit.c
+                    }
+                    x.score += [0i64, 30, 220, 320, 500][name.to_u64()]
+                    if hit.count > 0 { x.score += 60 + std.num.min(hit.count, 20).to_i64() * 3 }
+                    if hit.whole { x.score += 50 }
+                }
+            }
+            if ok {
+                out.files += 1
+                out.matches += x.count
+                x.score += worth(path, r.time, now)
+                place(mut out.top, x, keep)
+            }
+        }
+    }
+    out
+}
+
+fn inside(path: str, part: [u8]) -> bool {
+    let p = bfe.text.folded(path)
+    p.view_of().find(0, p.len(), part) < p.len()
+}
+
+pub fn merge(parts: Vec<Part>, keep: u64) -> Part {
+    let out = Part { files: 0, matches: 0, top: [] }
+    for p in parts {
+        out.files += p.files
+        out.matches += p.matches
+        for x in p.top { place(mut out.top, x, keep) }
+    }
+    out
+}
+
+test "queries split into words, phrases and filters" {
+    let q = parse("Hello \"two words\" ext:MD in:Docs")
+    assert q.terms.len() == 2 && q.ext == "md" && q.folder == std.bytes.of_str("docs")
+    assert q.terms[1].bytes == std.bytes.of_str("two words")
+    assert parse("  ").terms.len() == 0
+}

@@ -1,0 +1,1015 @@
+/// What input and finished work do to the state.
+namespace bfe.act
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn say(mut a: bfe.app.App, text: str, bad: bool) needs { std.sys.Clock } {
+    a.toast = text.clone()
+    a.toast_bad = bad
+    a.toast_undo = false
+    a.toast_until = std.sys.Clock.now() + (if bad { 9000000000u64 } else { 6000000000u64 })
+}
+
+fn work(mut a: bfe.app.App, bus: bfe.work.Bus, move j: bfe.work.Job) {
+    a.jobs += 1
+    bus.ask(move j)
+}
+
+/// Asks for a pane's contents again, keeping what is selected and where it is scrolled.
+pub fn reload(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64) needs { std.sys.Clock } {
+    let path = a.panes[i].path.clone()
+    if path == "home:" { a.panes[i].busy = false; return }
+    a.count += 1
+    let gen = a.count
+    a.panes[i].gen = gen
+    if path == "shelf:" {
+        let f = bfe.folder.empty("")
+        for s in a.shelf { f.add(s, if bfe.format.ext(s).is_empty() { bfe.folder.DIR } else { 0u32 }, 0, 0) }
+        listed(mut a, bus, i, f, [], true, false)
+        return
+    }
+    if bfe.work.virtual(path) { bus.find_now.store(gen, .Release) }
+    bus.ask(bfe.work.Job.List { pane: a.panes[i].id, gen, path })
+}
+
+/// Tells Windows which folders to watch: the ones on show.
+fn watch(a: bfe.app.App) needs { bfe.win.Host } {
+    let t = a.tabs[a.tab].clone()
+    for k in 0..2 {
+        let i = a.find_pane(if k == 0 { t.a } else { t.b })
+        let p = if i != NONE && a.panes[i].real() { a.panes[i].path.clone() } else { "" }
+        bfe.win.Host.watch(k.to_i32(), if p.ends_with(":") { "$p/" } else { p })
+    }
+}
+
+fn show_folder(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, path: str) needs { std.sys.Clock, bfe.win.Host } {
+    let old = a.panes[i].by
+    a.panes[i].path = path.clone()
+    a.panes[i].folder = bfe.folder.empty(path)
+    a.panes[i].order = []
+    a.panes[i].picked = []
+    a.panes[i].sizes = []
+    a.panes[i].cursor = NONE
+    a.panes[i].top = 0
+    a.panes[i].filter = ""
+    a.panes[i].busy = true
+    a.panes[i].ok = true
+    // Gathered lists arrive in their own best order.
+    a.panes[i].by = if path == "recent:" { .Time } else if bfe.work.virtual(path) { .None } else if old is .None { .Name } else { old }
+    if path == "recent:" { a.panes[i].down = true } else if bfe.work.virtual(path) || (old is .None) { a.panes[i].down = false }
+    a.typing = .Nothing
+    reload(mut a, bus, i)
+    watch(a)
+}
+
+/// Goes somewhere new, remembering the way back.
+pub fn go(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, path: str) needs { std.sys.Clock, bfe.win.Host } {
+    if a.panes[i].path == path { return reload(mut a, bus, i) }
+    let was = a.panes[i].path.clone()
+    // Each letter typed in the search box is not a place of its own.
+    if !(was.starts_with("find:") && path.starts_with("find:")) { a.panes[i].back.push(was) }
+    a.panes[i].next = []
+    show_folder(mut a, bus, i, path)
+}
+
+fn step_back(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, forward: bool) needs { std.sys.Clock, bfe.win.Host } {
+    let got = if forward { (try a.panes[i].next.pop()).ok() } else { (try a.panes[i].back.pop()).ok() }
+    let .Some(p) = got else { return }
+    let was = a.panes[i].path.clone()
+    if bfe.format.parent(was) == p { a.panes[i].want = bfe.format.leaf(was) }
+    if forward { a.panes[i].back.push(was) } else { a.panes[i].next.push(was) }
+    show_folder(mut a, bus, i, p)
+}
+
+fn up(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64) needs { std.sys.Clock, bfe.win.Host } {
+    let p = a.panes[i].path.clone()
+    let base = bfe.app.base(p)
+    let to = if bfe.work.virtual(p) { if base.is_empty() { "home:" } else { base.clone() } } else { bfe.format.parent(p) }
+    if to != base { a.panes[i].want = bfe.format.leaf(p) }
+    go(mut a, bus, i, if to.is_empty() { "home:" } else { to })
+}
+
+fn new_pane(mut a: bfe.app.App, path: str) -> u64 {
+    a.count += 1
+    a.panes.push(bfe.app.pane(a.count, path))
+    a.count
+}
+
+pub fn new_tab(mut a: bfe.app.App, bus: bfe.work.Bus, path: str) needs { std.sys.Clock, bfe.win.Host } {
+    let id = new_pane(mut a, path)
+    a.tabs.push(bfe.app.Tab { a: id, b: 0, right: false })
+    a.tab = a.tabs.len() - 1
+    show_folder(mut a, bus, a.find_pane(id), path)
+}
+
+fn drop_pane(mut a: bfe.app.App, id: u64) {
+    let i = a.find_pane(id)
+    if i != NONE { let _ = try a.panes.remove(i) }
+}
+
+fn close_tab(mut a: bfe.app.App, k: u64) needs { bfe.win.Host } {
+    if a.tabs.len() == 1 {
+        a.open = false
+        return
+    }
+    let t = a.tabs[k].clone()
+    drop_pane(mut a, t.a)
+    if t.b != 0 { drop_pane(mut a, t.b) }
+    let _ = try a.tabs.remove(k)
+    if a.tab > k || a.tab >= a.tabs.len() { a.tab -= 1 }
+    watch(a)
+}
+
+fn open_tab(mut a: bfe.app.App, bus: bfe.work.Bus, k: u64) needs { std.sys.Clock, bfe.win.Host } {
+    if k >= a.tabs.len() { return }
+    a.tab = k
+    a.typing = .Nothing
+    watch(a)
+    refresh(mut a, bus)
+}
+
+/// Reloads every folder on show.
+fn refresh(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock } {
+    let t = a.tabs[a.tab].clone()
+    for id in [t.a, t.b] {
+        let i = a.find_pane(id)
+        // A finished search or comparison is only repeated when asked.
+        if i != NONE && (a.panes[i].real() || a.panes[i].path == "shelf:") { reload(mut a, bus, i) }
+    }
+}
+
+/// Puts the rows in order again after sorting, filtering or new sizes, holding the cursor's file.
+fn arrange(mut a: bfe.app.App, i: u64) {
+    let r = a.panes[i].row(a.panes[i].cursor)
+    let low = bfe.text.folded(a.panes[i].filter)
+    let hidden = a.hidden || bfe.work.virtual(a.panes[i].path)
+    let o = bfe.folder.arrange(a.panes[i].folder, a.panes[i].by, a.panes[i].down, hidden, low, a.panes[i].sizes)
+    a.panes[i].cursor = NONE
+    if r != NONE {
+        for k in 0..o.len() {
+            if o[k] == r { a.panes[i].cursor = k }
+        }
+    }
+    a.panes[i].order = o
+    a.panes[i].top = std.num.clamp(a.panes[i].top, 0, bfe.view.lowest(a, i))
+}
+
+fn keep(p: bfe.app.Pane) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for r in p.chosen() { out.insert(p.folder.name(r)) }
+    out
+}
+
+fn listed(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, f: bfe.folder.Folder, picked: Vec<u64>, ok: bool, more: bool) {
+    let old = keep(a.panes[i])
+    let r = a.panes[i].row(a.panes[i].cursor)
+    let at = if r == NONE { "" } else { a.panes[i].folder.name(r) }
+    let want = a.panes[i].want.clone()
+    let n = f.rows.len()
+    let mine: Vec<bool> = Vec.filled<bool>(n, false)
+    for k in picked { mine[k] = true }
+    let sizes: Vec<u64> = Vec.filled<u64>(n, bfe.folder.UNKNOWN)
+    let cursor = NONE
+    for k in 0..n {
+        let look = old.len() > 0 || !at.is_empty() || !want.is_empty()
+        if !look && !f.rows[k].is_dir() { continue }
+        let name = f.name(k)
+        if old.contains(name) && want.is_empty() { mine[k] = true }
+        if name == want {
+            cursor = k
+            mine[k] = true
+        } else if name == at && cursor == NONE { cursor = k }
+        if f.rows[k].is_dir() { sizes[k] = a.known.lookup(f.full(k)) ?? bfe.folder.UNKNOWN }
+    }
+    a.panes[i].folder = f.clone()
+    a.panes[i].picked = mine
+    a.panes[i].sizes = sizes
+    a.panes[i].ok = ok
+    a.panes[i].busy = more
+    // `arrange` finds the cursor's new position from its row.
+    a.panes[i].order = if cursor == NONE { [] } else { [cursor] }
+    a.panes[i].cursor = if cursor == NONE { NONE } else { 0 }
+    arrange(mut a, i)
+    if !want.is_empty() && a.panes[i].cursor != NONE {
+        a.panes[i].want = ""
+        reveal(mut a, i)
+    }
+    if a.panes[i].real() && a.panes[i].path.contains("/") { measure(mut a, bus, i) }
+}
+
+/// Starts working out the sizes of the folders in a pane.
+fn measure(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64) {
+    let paths: Vec<str> = []
+    let rows: Vec<u64> = []
+    for k in a.panes[i].order {
+        let r = a.panes[i].folder.rows[k]
+        if r.is_dir() && (r.flags & bfe.folder.LINK) == 0 {
+            paths.push(a.panes[i].folder.full(k))
+            rows.push(k)
+        }
+    }
+    let gen = a.panes[i].gen
+    bus.size_now.store(gen, .Release)
+    if paths.len() > 0 { bus.ask(bfe.work.Job.Sizes { pane: a.panes[i].id, gen, paths, rows }) }
+}
+
+fn reveal(mut a: bfe.app.App, i: u64) {
+    let c = a.panes[i].cursor
+    if c == NONE { return }
+    let h = bfe.view.step(a, i)
+    let y = (c / bfe.view.across(a, i)).to_i64() * h
+    let room = bfe.view.list_box(a, i).h
+    if y < a.panes[i].top { a.panes[i].top = y }
+    if y + h + 8 > a.panes[i].top + room { a.panes[i].top = y + h + 8 - room }
+    a.panes[i].top = std.num.clamp(a.panes[i].top, 0, bfe.view.lowest(a, i))
+}
+
+fn clear(mut a: bfe.app.App, i: u64) {
+    for x in mut a.panes[i].picked { x = false }
+}
+
+/// Selects from the anchor to `at`.
+fn span(mut a: bfe.app.App, i: u64, at: u64) {
+    let n = a.panes[i].order.len()
+    if n == 0 { return }
+    let x = std.num.min(std.num.min(a.panes[i].anchor, at), n - 1)
+    let y = std.num.min(std.num.max(a.panes[i].anchor, at), n - 1)
+    clear(mut a, i)
+    for k in x..y + 1 {
+        let r = a.panes[i].order[k]
+        a.panes[i].picked[r] = true
+    }
+}
+
+fn choose(mut a: bfe.app.App, i: u64, at: u64, mods: i64) {
+    let r = a.panes[i].row(at)
+    if r == NONE { return }
+    if (mods & 2) != 0 { span(mut a, i, at) } else {
+        if (mods & 1) != 0 { a.panes[i].picked[r] = !a.panes[i].picked[r] } else {
+            clear(mut a, i)
+            a.panes[i].picked[r] = true
+        }
+        a.panes[i].anchor = at
+    }
+    a.panes[i].cursor = at
+}
+
+/// Asks for a preview when a single file is selected and it is not the one on show.
+fn preview(mut a: bfe.app.App, bus: bfe.work.Bus) {
+    let i = a.active()
+    if !a.preview || i == NONE || a.panes[i].path == "home:" { return }
+    let r = NONE
+    let n: u64 = 0
+    for k in 0..a.panes[i].picked.len() {
+        if a.panes[i].picked[k] {
+            n += 1
+            r = k
+            if n > 1 { return }
+        }
+    }
+    if n != 1 || r >= a.panes[i].folder.rows.len() { return }
+    let p = a.panes[i].folder.full(r)
+    if a.shown.path == p { return }
+    let dir = a.panes[i].folder.rows[r].is_dir()
+    a.shown = bfe.app.Shown { path: p.clone(), text: "", note: "", w: 0, h: 0 }
+    // Reading a file that is only online would download it.
+    if (a.panes[i].folder.rows[r].flags & bfe.folder.ONLINE) != 0 { return }
+    bus.ask(bfe.work.Job.Look { path: p.clone(), dir })
+    if !dir { bus.ask(bfe.work.Job.Thumb { id: 1, path: p, size: 512 }) }
+}
+
+/// Asks for the thumbnails now on screen, a few at a time so that scrolling past does no work.
+pub fn thumbs(mut a: bfe.app.App, bus: bfe.work.Bus) {
+    let t = a.tabs[a.tab].clone()
+    for id in [t.a, t.b] {
+        let i = a.find_pane(id)
+        if i == NONE || !a.panes[i].grid { continue }
+        let n = bfe.view.across(a, i)
+        let h = bfe.view.step(a, i)
+        let first = (a.panes[i].top / h).to_u64() * n
+        let last = std.num.min(a.panes[i].order.len(), first + ((bfe.view.list_box(a, i).h / h).to_u64() + 2) * n)
+        for at in first..last {
+            if a.thumb_wait >= 16 { return }
+            let r = a.panes[i].order[at]
+            let k = bfe.format.kind(a.panes[i].folder.name(r), a.panes[i].folder.rows[r].is_dir())
+            if !(k is .Image | .Video | .Pdf) || (a.panes[i].folder.rows[r].flags & bfe.folder.ONLINE) != 0 { continue }
+            thumb(mut a, bus, bfe.view.thumb_key(a, i, r), a.panes[i].folder.full(r))
+        }
+    }
+}
+
+fn thumb(mut a: bfe.app.App, bus: bfe.work.Bus, key: str, path: str) {
+    if a.thumbs.contains(key) { return }
+    // Slots 0 and 1 are taken: nothing, and the preview.
+    if a.thumb_keys.len() == 0 {
+        a.thumb_keys = Vec.filled<str>(bfe.app.THUMBS, "")
+        a.thumb_sizes = Vec.filled<(u64, u64)>(bfe.app.THUMBS, (0, 0))
+    }
+    let id = 2 + a.thumb_next % (bfe.app.THUMBS - 2)
+    a.thumb_next += 1
+    let old = a.thumb_keys[id].clone()
+    if !old.is_empty() { let _ = a.thumbs.remove(old) }
+    a.thumb_keys[id] = key.clone()
+    a.thumb_sizes[id] = (0, 0)
+    a.thumbs.insert(key.clone(), id)
+    a.thumb_wait += 1
+    bus.ask(bfe.work.Job.Thumb { id, path: path.clone(), size: (std.num.max(96, 112 * a.dpi / 96)).to_u64() })
+}
+
+/// Takes in one finished piece of work.
+pub fn done(mut a: bfe.app.App, bus: bfe.work.Bus, move d: bfe.work.Done) needs { std.sys.Clock, bfe.win.Host } {
+    match d {
+        .Listed { pane, gen, ok, more, folder, picked } => {
+            let i = a.find_pane(pane)
+            if i != NONE && a.panes[i].gen == gen { listed(mut a, bus, i, folder, picked, ok, more) }
+        },
+        .Sized { pane, gen, row, path, bytes } => {
+            a.known.insert(path.clone(), bytes)
+            let i = a.find_pane(pane)
+            if i != NONE && a.panes[i].gen == gen {
+                a.panes[i].sizes[row] = bytes
+                if a.panes[i].by is .Size { arrange(mut a, i) }
+            }
+        },
+        .Thumbed { id, w, h } => {
+            if id == 1 {
+                a.shown.w = w
+                a.shown.h = h
+            } else {
+                a.thumb_wait -= std.num.min(a.thumb_wait, 1)
+                a.thumb_sizes[id] = (w, h)
+            }
+        },
+        .Looked { path, text, note } => {
+            if a.shown.path == path {
+                a.shown.text = text.clone()
+                a.shown.note = note.clone()
+            }
+        },
+        .Finished { text, bad, undo, show } => finished(mut a, bus, text, bad, undo, show),
+        .Locked { text } => {
+            a.jobs -= std.num.min(a.jobs, 1)
+            a.undo_next = false
+            a.asked = text.lines()
+            if a.asked.len() == 0 { a.asked.push("No program has it open.") }
+            a.question = .Locked
+        },
+    }
+}
+
+fn finished(mut a: bfe.app.App, bus: bfe.work.Bus, text: str, bad: bool, undo: bfe.work.Undo, show: str) needs { std.sys.Clock } {
+    a.jobs -= std.num.min(a.jobs, 1)
+    if undo.from.len() > 0 {
+        if a.undo.len() >= 50 { let _ = try a.undo.remove(0) }
+        a.undo.push(undo.clone())
+    }
+    if !text.is_empty() { say(mut a, text, bad) }
+    a.toast_undo = undo.from.len() > 0
+    let next = a.undo_next && a.jobs == 0
+    if next { a.undo_next = false }
+    let i = a.active()
+    if !show.is_empty() && a.panes[i].path == bfe.format.parent(show) {
+        clear(mut a, i)
+        a.panes[i].want = bfe.format.leaf(show)
+    }
+    refresh(mut a, bus)
+    // When the change failed or was cancelled there is nothing of it to take back.
+    if next && (undo.from.len() > 0 || !bad && !text.is_empty()) { bfe.act.undo(mut a, bus) }
+}
+
+fn stop_typing(mut a: bfe.app.App) {
+    a.typing = .Nothing
+    a.question = .None
+    a.note = ""
+}
+
+fn begin(mut a: bfe.app.App, t: bfe.app.Typing, text: str) {
+    a.typing = t
+    a.edit = bfe.edit.with(text)
+    a.choice = 0
+}
+
+fn ask(mut a: bfe.app.App, q: bfe.app.Question, asked: Vec<str>, text: str) {
+    begin(mut a, .Ask, text)
+    a.question = q
+    a.asked = asked.clone()
+    a.note = ""
+}
+
+fn run_tool(mut a: bfe.app.App, bus: bfe.work.Bus, tool: bfe.work.Tool, text: str) {
+    let i = a.active()
+    let paths = a.panes[i].paths()
+    let dir = bfe.app.base(a.panes[i].path)
+    if dir.is_empty() && paths.len() > 0 { dir = bfe.format.parent(paths[0]) }
+    work(mut a, bus, bfe.work.Job.Use { tool, paths, text: text.clone(), dir })
+}
+
+/// Opens folders here and everything else with its own program.
+fn open(mut a: bfe.app.App, bus: bfe.work.Bus, tab: bool) needs { std.sys.Clock, bfe.win.Host } {
+    let i = a.active()
+    let v = a.panes[i].chosen()
+    let many = v.len() > 1
+    for n in 0..std.num.min(v.len(), 15) {
+        let p = a.panes[i].folder.full(v[n])
+        if a.panes[i].folder.rows[v[n]].is_dir() {
+            if tab || many { new_tab(mut a, bus, p) } else { go(mut a, bus, i, p) }
+        } else {
+            bus.ask(bfe.work.Job.Run { verb: 0, path: p })
+        }
+    }
+}
+
+fn paste(mut a: bfe.app.App, bus: bfe.work.Bus) needs { bfe.win.Host } {
+    let i = a.active()
+    if !a.panes[i].real() { return }
+    let l = bfe.win.clipboard().lines()
+    if l.len() < 2 || l[0] == "text" { return }
+    let paths: Vec<str> = [l[k].clone() for k in 1..l.len()]
+    work(mut a, bus, bfe.work.Job.Move { kind: if l[0] == "move" { bfe.win.MOVE } else { bfe.win.COPY }, paths, dest: a.panes[i].path.clone() })
+}
+
+/// Takes back the latest change. While something is still running that is the latest change, so
+/// undo waits for it to end rather than taking back the one before.
+fn undo(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock } {
+    if a.jobs > 0 {
+        a.undo_next = true
+        return say(mut a, "This will be undone as soon as it has finished", false)
+    }
+    let .Some(u) = (try a.undo.pop()).ok() else { return say(mut a, "Nothing to undo", true) }
+    a.toast = ""
+    if u.made { work(mut a, bus, bfe.work.Job.Move { kind: bfe.win.RECYCLE, paths: u.from.clone(), dest: "undo" }) } else { work(mut a, bus, bfe.work.Job.Place { from: u.from.clone(), to: u.to.clone(), label: u.label.clone(), undoing: true, dirs: u.dirs.clone() }) }
+}
+
+fn split(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock, bfe.win.Host } {
+    let t = a.tabs[a.tab].clone()
+    if t.b == 0 {
+        let path = a.panes[a.active()].path.clone()
+        let id = new_pane(mut a, path)
+        a.tabs[a.tab].b = id
+        a.tabs[a.tab].right = true
+        show_folder(mut a, bus, a.find_pane(id), path)
+    } else {
+        // The side in use is the one that stays.
+        if t.right { a.tabs[a.tab].a = t.b }
+        a.tabs[a.tab].b = 0
+        a.tabs[a.tab].right = false
+        drop_pane(mut a, if t.right { t.a } else { t.b })
+        watch(a)
+    }
+}
+
+fn shelve(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock } {
+    let n: u64 = 0
+    for p in a.panes[a.active()].paths() {
+        if !a.shelf.contains(p) {
+            a.shelf.push(p.clone())
+            n += 1
+        }
+    }
+    a.toast = ""
+    if n > 0 { say(mut a, "${bfe.format.count(n, "item")} put on the shelf", false) }
+    refresh(mut a, bus)
+}
+
+fn from_shelf(mut a: bfe.app.App, bus: bfe.work.Bus, kind: i32) {
+    let i = a.active()
+    if !a.panes[i].real() || a.shelf.len() == 0 { return }
+    work(mut a, bus, bfe.work.Job.Move { kind, paths: a.shelf.clone(), dest: a.panes[i].path.clone() })
+    // Moved files are no longer where the shelf remembers them.
+    if kind == bfe.win.MOVE { a.shelf = [] }
+}
+
+fn tidy(mut a: bfe.app.App) needs { std.sys.Clock } {
+    let (from, to): (Vec<str>, Vec<str>) = bfe.tools.tidy(a.panes[a.active()].folder)
+    if from.len() == 0 { return say(mut a, "There is nothing to tidy here", true) }
+    let by: Map<str, u64> = Map.new()
+    for t in to {
+        let d = bfe.format.leaf(bfe.format.parent(t))
+        let n = by.lookup(d) ?? 0
+        by.insert(d, n + 1)
+    }
+    let lines: Vec<str> = []
+    for d in by.keys_view() { lines.push("${bfe.format.count(by.lookup(d) ?? 0, "file")} into $d") }
+    ask(mut a, .Tidy, lines, "")
+}
+
+fn rename_many(mut a: bfe.app.App) {
+    let i = a.active()
+    ask(mut a, .RenameMany, [bfe.format.leaf(p) for p in a.panes[i].paths()], "")
+}
+
+pub fn command(mut a: bfe.app.App, bus: bfe.work.Bus, c: bfe.app.Cmd) needs { std.sys.Clock, bfe.win.Host } {
+    let i = a.active()
+    if !a.pick().can(c) { return }
+    match c {
+        .Open => open(mut a, bus, false),
+        .OpenTab => open(mut a, bus, true),
+        .Cut | .Copy => {
+            let _ = bfe.win.Host.clip_set(if c is .Cut { 2 } else { 1 }, bfe.win.lines(a.panes[i].paths()))
+        },
+        .Paste => paste(mut a, bus),
+        .Delete => work(mut a, bus, bfe.work.Job.Move { kind: bfe.win.RECYCLE, paths: a.panes[i].paths(), dest: "" }),
+        .Rename => rename(mut a, i),
+        .RenameMany => rename_many(mut a),
+        .NewFolder => new_folder(mut a, bus, i),
+        .Undo => undo(mut a, bus),
+        .CopyPath => {
+            let _ = bfe.win.Host.clip_set(0, bfe.win.lines(a.panes[i].paths()).replace("/", "\\"))
+            say(mut a, "Path copied", false)
+        },
+        .SelectAll => {
+            for r in a.panes[i].order.clone() { a.panes[i].picked[r] = true }
+        },
+        .Fit => ask(mut a, .Fit, a.panes[i].paths(), "50 KB"),
+        .Jpeg => run_tool(mut a, bus, .Jpeg, ""),
+        .Png => run_tool(mut a, bus, .Png, ""),
+        .Pictures => run_tool(mut a, bus, .Pictures, ""),
+        .Join => run_tool(mut a, bus, .Join, ""),
+        .Zip => run_tool(mut a, bus, .Zip, ""),
+        .Unzip => run_tool(mut a, bus, .Unzip, ""),
+        .Checksum => run_tool(mut a, bus, .Checksum, ""),
+        .Index => run_tool(mut a, bus, .Index, ""),
+        .Lockers => work(mut a, bus, bfe.work.Job.Lockers { paths: a.panes[i].paths() }),
+        .Tidy => tidy(mut a),
+        .Shelve => shelve(mut a, bus),
+        .ShelfCopy => from_shelf(mut a, bus, bfe.win.COPY),
+        .ShelfMove => from_shelf(mut a, bus, bfe.win.MOVE),
+        _ => around(mut a, bus, i, c),
+    }
+}
+
+/// Commands about the window and where it is, rather than about files.
+fn around(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, c: bfe.app.Cmd) needs { std.sys.Clock, bfe.win.Host } {
+    match c {
+        .Refresh => {
+            a.known = Map.new()
+            reload(mut a, bus, i)
+        },
+        .Duplicates => go(mut a, bus, i, "same:${bfe.app.base(a.panes[i].path)}"),
+        .Shelf => go(mut a, bus, i, "shelf:"),
+        .Recent => go(mut a, bus, i, "recent:"),
+        .ShelfClear => {
+            a.shelf = []
+            refresh(mut a, bus)
+        },
+        .Stop => bus.halt.store(1, .Release),
+        .Sizes => measure(mut a, bus, i),
+        .Split => split(mut a, bus),
+        .Preview => { a.preview = !a.preview },
+        .Grid => {
+            a.panes[i].grid = !a.panes[i].grid
+            a.panes[i].top = 0
+            reveal(mut a, i)
+        },
+        .Hidden => {
+            a.hidden = !a.hidden
+            for k in 0..a.panes.len() { arrange(mut a, k) }
+        },
+        .Terminal => {
+            let _ = bfe.win.Host.command(1, "powershell.exe -NoLogo", "${bfe.app.base(a.panes[i].path)}/")
+        },
+        .Properties => bfe.win.Host.window_job(3, 0, 0, bfe.win.lines(a.panes[i].paths())),
+        .More => bfe.win.Host.window_job(2, a.mx.to_i32(), a.my.to_i32(), bfe.win.lines(a.panes[i].paths())),
+        .OpenWith => bus.ask(bfe.work.Job.Run { verb: 3, path: a.panes[i].paths()[0].clone() }),
+        .NewTab => new_tab(mut a, bus, "home:"),
+        .CloseTab => close_tab(mut a, a.tab),
+        .Palette => begin(mut a, .Palette, ""),
+        .About => ask(mut a, .About, bfe.app.about(), ""),
+        .Search => begin(mut a, .Search, if a.panes[i].path.starts_with("find:") { bfe.app.title(a.panes[i].path).replace("Search: ", "") } else { "" }),
+        .Path => begin(mut a, .Path, bfe.app.base(a.panes[i].path).replace("/", "\\")),
+        _ => (),
+    }
+}
+
+fn rename(mut a: bfe.app.App, i: u64) {
+    let r = a.panes[i].chosen()[0]
+    for k in 0..a.panes[i].order.len() {
+        if a.panes[i].order[k] == r { a.panes[i].cursor = k }
+    }
+    reveal(mut a, i)
+    a.typing = .Name
+    a.edit = bfe.edit.naming(bfe.format.leaf(a.panes[i].folder.name(r)), a.panes[i].folder.rows[r].is_dir())
+}
+
+fn new_folder(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64) {
+    let have: Set<str> = Set.new()
+    for r in 0..a.panes[i].folder.rows.len() {
+        if a.panes[i].folder.rows[r].is_dir() { have.insert(a.panes[i].folder.name(r)) }
+    }
+    let n = "New folder"
+    let k: u64 = 2
+    while have.contains(n) {
+        n = "New folder ($k)"
+        k += 1
+    }
+    work(mut a, bus, bfe.work.Job.Folder { path: "${a.panes[i].path}/$n" })
+}
+
+/// Enter, or the main button, on whatever is being typed or asked.
+fn accept(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock, bfe.win.Host } {
+    let i = a.active()
+    let text = a.edit.text.trim()
+    let what = a.typing
+    if a.question is .None {
+        if what is .Palette { return pick_offer(mut a, bus, a.choice) }
+        a.typing = .Nothing
+        if what is .Path && !text.is_empty() { visit(mut a, bus, i, text) }
+        if what is .Name { rename_one(mut a, bus, i, text) }
+        return
+    }
+    answer(mut a, bus, i, text)
+}
+
+fn answer(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, text: str) {
+    let q = a.question
+    if q is .Fit {
+        if bfe.format.bytes_of(text).is_none() { a.note = "Type a size, such as 50 KB"; return }
+        run_tool(mut a, bus, .Fit, text)
+    }
+    if q is .RenameMany {
+        let new = bfe.rename.plan(a.asked, text)
+        let bad = clash(a, i, new)
+        if !bad.is_empty() { a.note = bad; return }
+        let from = a.panes[i].paths()
+        let to: Vec<str> = ["${bfe.format.parent(from[k])}/${new[k]}" for k in 0..from.len()]
+        work(mut a, bus, bfe.work.Job.Place { from, to, label: "Renamed", undoing: false, dirs: [] })
+    }
+    if q is .Tidy {
+        let (from, to): (Vec<str>, Vec<str>) = bfe.tools.tidy(a.panes[i].folder)
+        work(mut a, bus, bfe.work.Job.Place { from, to, label: "Tidied", undoing: false, dirs: [] })
+    }
+    stop_typing(mut a)
+}
+
+/// Checks a renaming plan against the files that are staying.
+fn clash(a: bfe.app.App, i: u64, new: Vec<str>) -> str {
+    let others: Set<str> = Set.new()
+    for r in 0..a.panes[i].folder.rows.len() {
+        if !a.panes[i].picked[r] { others.insert(std.text.from_utf8_lossy(bfe.text.folded(a.panes[i].folder.bytes(r)))) }
+    }
+    bfe.rename.problem(a.asked, new, others)
+}
+
+fn rename_one(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, text: str) needs { std.sys.Clock } {
+    let r = a.panes[i].row(a.panes[i].cursor)
+    if r == NONE { return }
+    let from = a.panes[i].folder.full(r)
+    if text.is_empty() || text == bfe.format.leaf(from) { return }
+    if !bfe.rename.allowed(text) { return say(mut a, "A name cannot hold \\ / : * ? \" < > |", true) }
+    work(mut a, bus, bfe.work.Job.Place { from: [from.clone()], to: ["${bfe.format.parent(from)}/$text"], label: "Renamed", undoing: false, dirs: [] })
+}
+
+/// Goes to a typed path. A file opens its folder with the file selected.
+fn visit(mut a: bfe.app.App, bus: bfe.work.Bus, i: u64, text: str) needs { std.sys.Clock, bfe.win.Host } {
+    let p = bfe.db.clean(text.replace("\"", ""))
+    if p.len() == 2 && p.byte(1) == ':' { return go(mut a, bus, i, p) }
+    let f = bfe.format.ext(p)
+    if f.is_empty() { go(mut a, bus, i, p) } else {
+        a.panes[i].want = bfe.format.leaf(p)
+        go(mut a, bus, i, bfe.format.parent(p))
+    }
+}
+
+fn pick_offer(mut a: bfe.app.App, bus: bfe.work.Bus, k: u64) needs { std.sys.Clock, bfe.win.Host } {
+    let list = a.offers()
+    a.typing = .Nothing
+    if k < list.len() { command(mut a, bus, list[k].cmd) }
+}
+
+/// After every change to the text being typed.
+fn typed(mut a: bfe.app.App, bus: bfe.work.Bus) needs { std.sys.Clock, bfe.win.Host } {
+    a.choice = 0
+    a.note = ""
+    let i = a.active()
+    let text = a.edit.text.clone()
+    if a.typing is .Filter {
+        a.panes[i].filter = text
+        a.panes[i].top = 0
+        arrange(mut a, i)
+        if a.panes[i].order.len() > 0 { choose(mut a, i, 0, 0) }
+    } else if a.typing is .Search {
+        let base = bfe.app.base(a.panes[i].path)
+        if text.trim().is_empty() { return go(mut a, bus, i, base) }
+        let e = a.edit.clone()
+        go(mut a, bus, i, "find:$base|${text.trim()}")
+        // Going somewhere ends typing, but here the person is still typing.
+        a.typing = .Search
+        a.edit = e
+    }
+}
+
+/// One pressed key. Returns after the first use found for it.
+pub fn key(mut a: bfe.app.App, bus: bfe.work.Bus, k: i64, mods: i64) needs { std.sys.Clock, bfe.win.Host } {
+    let ctrl = (mods & 1) != 0
+    let shift = (mods & 2) != 0
+    if k == 27 { return escape(mut a) }
+    if k == 0xA6 || k == 0xA7 { return step_back(mut a, bus, a.active(), k == 0xA7) }
+    if !(a.typing is .Nothing) && editing(mut a, bus, k, ctrl, shift) { return }
+    if !(a.question is .None) { if k == 13 { accept(mut a, bus) }; return }
+    if a.typing is .Palette | .Name | .Path { return }
+    if shortcut(mut a, bus, k, ctrl, shift, (mods & 4) != 0) { return }
+    moving(mut a, k, ctrl, shift)
+}
+
+fn escape(mut a: bfe.app.App) {
+    let i = a.active()
+    if !(a.typing is .Nothing) || !(a.question is .None) {
+        if a.typing is .Filter { a.panes[i].filter = ""; arrange(mut a, i) }
+        return stop_typing(mut a)
+    }
+    if !a.panes[i].filter.is_empty() { a.panes[i].filter = ""; return arrange(mut a, i) }
+    a.toast = ""
+    clear(mut a, i)
+}
+
+/// Keys that belong to the text box. Returns false for the ones it has no use for.
+fn editing(mut a: bfe.app.App, bus: bfe.work.Bus, k: i64, ctrl: bool, shift: bool) -> bool needs { std.sys.Clock, bfe.win.Host } {
+    if k == 13 {
+        if a.typing is .Filter | .Search { a.typing = .Nothing; if a.panes[a.active()].chosen().len() > 0 { return false }; return true }
+        accept(mut a, bus)
+        return true
+    }
+    if (k == 38 || k == 40) && (a.typing is .Palette) {
+        let n = std.num.max(1, a.offers().len())
+        a.choice = if k == 40 { (a.choice + 1) % n } else { (a.choice + n - 1) % n }
+        return true
+    }
+    if k == 38 || k == 40 || k == 33 || k == 34 { return false }
+    if k == 8 || (k == 46 && !(a.typing is .Filter)) {
+        a.edit.erase(k == 46)
+        typed(mut a, bus)
+        if a.typing is .Filter && a.edit.text.is_empty() { a.typing = .Nothing }
+        return true
+    }
+    if k == 37 || k == 39 || k == 36 || k == 35 {
+        a.edit.move_to(if k == 37 { -1 } else if k == 39 { 1 } else if k == 36 { -2 } else { 2 }, shift)
+        return true
+    }
+    if ctrl && k == 'A' && !(a.typing is .Filter) { a.edit.all(); return true }
+    if ctrl && (k == 'C' || k == 'X') && a.edit.at != a.edit.mark && !(a.typing is .Filter) {
+        let _ = bfe.win.Host.clip_set(0, a.edit.picked())
+        if k == 'X' { a.edit.insert(""); typed(mut a, bus) }
+        return true
+    }
+    if ctrl && k == 'V' && !(a.typing is .Filter) {
+        let l = bfe.win.clipboard().lines()
+        if l.len() > 1 { a.edit.insert(l[1]); typed(mut a, bus) }
+        return true
+    }
+    false
+}
+
+fn chord(k: i64, ctrl: bool, shift: bool, alt: bool) -> bfe.app.Cmd {
+    if alt && k == 13 { return .Properties }
+    if ctrl && shift {
+        return if k == 'R' { .RenameMany } else if k == 'N' { .NewFolder } else if k == 'C' { .CopyPath } else if k == 'T' { .Terminal } else { .Palette }
+    }
+    if ctrl {
+        return if k == 'C' { .Copy } else if k == 'X' { .Cut } else if k == 'V' { .Paste } else if k == 'Z' { .Undo } else if k == 'A' { .SelectAll } else if k == 'F' { .Search } else if k == 'L' { .Path } else if k == 'D' { .Split } else if k == 'P' { .Preview } else if k == 'G' { .Grid } else if k == 'H' { .Hidden } else if k == 'T' { .NewTab } else if k == 'W' { .CloseTab } else if k == 'B' { .Shelve } else if k == 'R' { .Refresh } else if k == 13 { .OpenTab } else { .Palette }
+    }
+    if k == 46 { .Delete } else if k == 113 { .Rename } else if k == 116 { .Refresh } else if k == 13 { .Open } else if k == 121 && shift { .More } else { .Palette }
+}
+
+fn shortcut(mut a: bfe.app.App, bus: bfe.work.Bus, k: i64, ctrl: bool, shift: bool, alt: bool) -> bool needs { std.sys.Clock, bfe.win.Host } {
+    let i = a.active()
+    if alt && k == 37 { step_back(mut a, bus, i, false); return true }
+    if alt && k == 39 { step_back(mut a, bus, i, true); return true }
+    if (alt && k == 38) || k == 8 { up(mut a, bus, i); return true }
+    if ctrl && k == 9 { open_tab(mut a, bus, (a.tab + (if shift { a.tabs.len() - 1 } else { 1 })) % a.tabs.len()); return true }
+    if k == 9 && a.tabs[a.tab].b != 0 { a.tabs[a.tab].right = !a.tabs[a.tab].right; return true }
+    if ctrl && k >= '1' && k <= '9' { open_tab(mut a, bus, (k - '1').to_u64()); return true }
+    let c = chord(k, ctrl, shift, alt)
+    if c is .Palette && !(ctrl && k == 'K') { return false }
+    command(mut a, bus, c)
+    true
+}
+
+/// Arrow keys, Home, End and the page keys.
+fn moving(mut a: bfe.app.App, k: i64, ctrl: bool, shift: bool) {
+    let i = a.active()
+    let n = a.panes[i].order.len()
+    if n == 0 { return }
+    let wide = bfe.view.across(a, i).to_i64()
+    let page = std.num.max(1, bfe.view.list_box(a, i).h / bfe.view.step(a, i) - 1) * wide
+    let by = if k == 38 { -wide } else if k == 40 { wide } else if k == 37 { -1 } else if k == 39 { 1 } else if k == 33 { -page } else if k == 34 { page } else if k == 36 { -4000000000 } else if k == 35 { 4000000000 } else { 0 }
+    if by == 0 || (wide == 1 && (k == 37 || k == 39)) { return }
+    let from = if a.panes[i].cursor == NONE { if by > 0 { -1 } else { 0 } } else { a.panes[i].cursor.to_i64() }
+    let to = std.num.clamp(from + by, 0, n.to_i64() - 1).to_u64()
+    if ctrl { a.panes[i].cursor = to } else { choose(mut a, i, to, if shift { 2 } else { 0 }) }
+    reveal(mut a, i)
+}
+
+/// A typed character: into the box in use, or else into the filter.
+pub fn char(mut a: bfe.app.App, bus: bfe.work.Bus, unit: i64, mods: i64) needs { std.sys.Clock, bfe.win.Host } {
+    if (mods & 1) != 0 && (mods & 4) == 0 { return }
+    let v: Vec<u8> = []
+    bfe.text.push_char(mut v, unit.to_u32())
+    let s = std.text.from_utf8_lossy(v)
+    if a.typing is .Nothing {
+        let i = a.active()
+        if a.panes[i].path == "home:" || (s == " " && a.panes[i].filter.is_empty()) { return }
+        begin(mut a, .Filter, a.panes[i].filter.clone())
+        a.edit.move_to(2, false)
+    }
+    a.edit.insert(s)
+    typed(mut a, bus)
+}
+
+/// The topmost thing at a point.
+fn under(a: bfe.app.App, x: i64, y: i64) -> bfe.app.Act {
+    let k = a.hits.len()
+    while k > 0 {
+        k -= 1
+        if a.hits[k].area.has(x, y) { return a.hits[k].act }
+    }
+    .None
+}
+
+fn focus(mut a: bfe.app.App, i: u64) {
+    if a.tabs[a.tab].b != 0 { a.tabs[a.tab].right = a.panes[i].id == a.tabs[a.tab].b }
+}
+
+pub fn down(mut a: bfe.app.App, bus: bfe.work.Bus, x: i64, y: i64, button: i64, clicks: i64, mods: i64) needs { std.sys.Clock, bfe.win.Host } {
+    a.mx = x
+    a.my = y
+    a.hx = x
+    a.hy = y
+    a.dragging = false
+    let t = under(a, x, y)
+    a.held = if button == 0 { t } else { .None }
+    if !(t is .Inside) && (a.typing is .Name | .Path | .Search | .Filter) { a.typing = .Nothing }
+    match t {
+        .Row(i, at) => {
+            focus(mut a, i)
+            if button == 2 {
+                choose(mut a, i, at, 0)
+                return command(mut a, bus, .OpenTab)
+            }
+            if clicks == 2 { return command(mut a, bus, .Open) }
+            // Pressing on a selected file may start a drag of all of them, so keep them for now.
+            let on = a.panes[i].picked[a.panes[i].order[at]]
+            if !on || (button == 0 && mods != 0) { choose(mut a, i, at, mods) } else { a.panes[i].cursor = at }
+        },
+        .Space(i) => {
+            focus(mut a, i)
+            if (mods & 3) == 0 { clear(mut a, i) }
+            if button == 0 && !a.panes[i].grid && a.panes[i].path != "home:" { a.band = i }
+        },
+        .Tab(k) => if button == 2 { close_tab(mut a, k) } else { open_tab(mut a, bus, k) },
+        .Behind => stop_typing(mut a),
+        .Bar(i) => drag_bar(mut a, i, y, true),
+        _ => (),
+    }
+}
+
+/// Moves the scroll bar with the mouse; a press outside its moving part jumps there.
+fn drag_bar(mut a: bfe.app.App, i: u64, y: i64, start: bool) {
+    let t = bfe.view.thumb(a, i)
+    if start {
+        a.hy = if y >= t.y && y < t.y + t.h { y - t.y } else { t.h / 2 }
+    }
+    let b = bfe.view.list_box(a, i)
+    a.panes[i].top = std.num.clamp((y - a.hy - b.y) * bfe.view.lowest(a, i) / std.num.max(1, b.h - t.h), 0, bfe.view.lowest(a, i))
+}
+
+pub fn moved(mut a: bfe.app.App, x: i64, y: i64, pressed: bool) needs { bfe.win.Host } {
+    a.mx = x
+    a.my = y
+    if a.held is .Bar(i) { return drag_bar(mut a, i, y, false) }
+    if a.band != NONE { return sweep(mut a, a.band, y) }
+    if !pressed || a.dragging { return }
+    if a.held is .Row(i, _) {
+        if std.num.max(x - a.hx, a.hx - x) + std.num.max(y - a.hy, a.hy - y) > 8 {
+            a.dragging = true
+            bfe.win.Host.window_job(1, 0, 0, bfe.win.lines(a.panes[i].paths()))
+        }
+    }
+}
+
+/// Selects the rows between where the button went down and the mouse.
+fn sweep(mut a: bfe.app.App, i: u64, y: i64) {
+    let b = bfe.view.list_box(a, i)
+    let h = bfe.view.step(a, i)
+    let n = a.panes[i].order.len()
+    if n == 0 { return }
+    let at = std.num.max(0, (y - b.y + a.panes[i].top) / h).to_u64()
+    let from = std.num.max(0, (a.hy - b.y + a.panes[i].top) / h).to_u64()
+    if from >= n && at >= n { return clear(mut a, i) }
+    a.panes[i].anchor = std.num.min(from, n - 1)
+    span(mut a, i, std.num.min(at, n - 1))
+    a.panes[i].cursor = std.num.min(at, n - 1)
+}
+
+pub fn released(mut a: bfe.app.App, bus: bfe.work.Bus, x: i64, y: i64, button: i64, mods: i64) needs { std.sys.Clock, bfe.win.Host } {
+    let t = under(a, x, y)
+    let was = a.held
+    let dragged = a.dragging
+    a.held = .None
+    a.dragging = false
+    a.band = NONE
+    if button == 1 {
+        if t is .Row(_, _) { bfe.win.Host.window_job(2, x.to_i32(), y.to_i32(), bfe.win.lines(a.panes[a.active()].paths())) } else if t is .Space(_) { begin(mut a, .Palette, "") }
+        return
+    }
+    if button != 0 || t != was || dragged { return }
+    match t {
+        .Row(i, at) => if mods == 0 && at < a.panes[i].order.len() { choose(mut a, i, at, 0) },
+        .Minimise => bfe.win.Host.window(1),
+        .Maximise => bfe.win.Host.window(2),
+        .Close => { a.open = false },
+        .TabClose(k) => close_tab(mut a, k),
+        .Back => step_back(mut a, bus, a.active(), false),
+        .Forward => step_back(mut a, bus, a.active(), true),
+        .Up => up(mut a, bus, a.active()),
+        .Crumb(end) => go(mut a, bus, a.active(), a.panes[a.active()].path[0..end].clone()),
+        .Go(k) => go(mut a, bus, a.active(), a.places[k].path.clone()),
+        .Drive(k) => go(mut a, bus, a.active(), a.drives[k].letter.clone()),
+        .Sort(i, by) => {
+            // Sizes and dates are most useful largest and newest first.
+            a.panes[i].down = if a.panes[i].by == by { !a.panes[i].down } else { by is .Size | .Time }
+            a.panes[i].by = by
+            arrange(mut a, i)
+        },
+        .Do(c) => command(mut a, bus, c),
+        .Choose(k) => pick_offer(mut a, bus, k),
+        .Yes => accept(mut a, bus),
+        .No => stop_typing(mut a),
+        .CloseApp(k) => ask_close(mut a, k),
+        .Link(k) => {
+            // Windows opens it in the person's own browser.
+            let _ = bfe.win.Host.command(1, "rundll32.exe url.dll,FileProtocolHandler ${a.asked[k].split("\t")[0]}", "")
+        },
+        _ => (),
+    }
+}
+
+fn ask_close(mut a: bfe.app.App, k: u64) needs { std.sys.Clock, bfe.win.Host } {
+    let p = a.asked[k].split("\t")
+    if (try std.num.parse_u64(p[0])).ok() is .Some(id) { bfe.win.Host.ask_close(id.to_u32()) }
+    stop_typing(mut a)
+    say(mut a, "Asked it to close. It may want to save your work first.", false)
+}
+
+pub fn wheel(mut a: bfe.app.App, x: i64, y: i64, by: i64) {
+    a.mx = x
+    a.my = y
+    let t = under(a, x, y)
+    if t is .Behind | .Inside | .Choose(_) { return }
+    let i = match t { .Row(i, _) => i, .Space(i) => i, .Bar(i) => i, .Sort(i, _) => i, _ => a.active() }
+    a.panes[i].top = std.num.clamp(a.panes[i].top - by * bfe.view.ROW_H * 3 * a.dpi / 96 / 120, 0, bfe.view.lowest(a, i))
+}
+
+/// The folder that files dropped here would go into, or nothing.
+fn landing(a: bfe.app.App, t: bfe.app.Act) -> str {
+    match t {
+        .Row(i, at) => {
+            let r = a.panes[i].order[at]
+            if a.panes[i].folder.rows[r].is_dir() { a.panes[i].folder.full(r) } else if a.panes[i].real() { a.panes[i].path.clone() } else { "" }
+        },
+        .Space(i) => if a.panes[i].real() { a.panes[i].path.clone() } else { "" },
+        .Go(k) => if bfe.work.virtual(a.places[k].path) { "" } else { a.places[k].path.clone() },
+        .Drive(k) => a.drives[k].letter.clone(),
+        .Crumb(end) => a.panes[a.active()].path[0..end].clone(),
+        _ => "",
+    }
+}
+
+pub fn hover(mut a: bfe.app.App, x: i64, y: i64) {
+    let t = if x < 0 { bfe.app.Act.None } else { under(a, x, y) }
+    a.over = if landing(a, t).is_empty() { .None } else { t }
+}
+
+pub fn dropped(mut a: bfe.app.App, bus: bfe.work.Bus, x: i64, y: i64, effect: i64, files: str) needs { std.sys.Clock } {
+    let t = under(a, x, y)
+    a.over = .None
+    a.held = .None
+    a.dragging = false
+    if t is .Go(k) {
+        if a.places[k].path == "shelf:" {
+            for p in files.lines() { if !a.shelf.contains(p) { a.shelf.push(p.clone()) } }
+            return refresh(mut a, bus)
+        }
+    }
+    let dest = landing(a, t)
+    if dest.is_empty() { return }
+    let paths: Vec<str> = []
+    for p in files.lines() {
+        // Dropping something where it already is, or into itself, does nothing.
+        if !p.is_empty() && !(effect == 2 && bfe.format.parent(p) == dest) && !bfe.db.covers(p, dest) { paths.push(p.clone()) }
+    }
+    if paths.len() > 0 { work(mut a, bus, bfe.work.Job.Move { kind: if effect == 2 { bfe.win.MOVE } else { bfe.win.COPY }, paths, dest }) }
+}
+
+/// The pane in watch slot `k` changed on disk. Looking again while a copy is filling the folder
+/// would only slow the copy down; the end of the copy refreshes everything.
+pub fn changed(mut a: bfe.app.App, bus: bfe.work.Bus, k: i64) needs { std.sys.Clock } {
+    if bus.total.load(.Acquire) > 0 { return }
+    let t = a.tabs[a.tab].clone()
+    let i = a.find_pane(if k == 0 { t.a } else { t.b })
+    if i != NONE && a.panes[i].real() { reload(mut a, bus, i) }
+}
+
+pub fn after(mut a: bfe.app.App, bus: bfe.work.Bus) {
+    thumbs(mut a, bus)
+    preview(mut a, bus)
+}

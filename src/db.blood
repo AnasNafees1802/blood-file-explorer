@@ -1,0 +1,414 @@
+/// The index on disk: a `state` file naming the live shards, and the shards themselves.
+/// Shards never change. An update writes new ones, then swaps `state` in one rename, so a crash
+/// at any moment leaves the old index or the new one, never a broken mix.
+namespace bfe.db
+
+pub struct Live {
+    pub name: str
+    pub dead: Vec<u64>
+}
+
+pub struct State {
+    pub roots: Vec<str>
+    pub all: bool
+    pub shards: Vec<Live>
+}
+
+/// Folders that hold programs and caches rather than anything a person wrote.
+const SKIP: str = "|node_modules|.git|.svn|.hg|__pycache__|.venv|venv|.cache|.nuget|.gradle|.m2|.cargo|.rustup|.bfe|.vs|$$recycle.bin|system volume information|windows|appdata|program files|program files (x86)|programdata|recovery|"
+
+pub fn clean(root: str) -> str {
+    let r = root.replace("\\", "/")
+    let n = r.len()
+    while n > 1 && r.byte(n - 1) == '/' { n -= 1 }
+    r[0..n].clone()
+}
+
+/// Whether folder `a` is `b` or holds it. Windows ignores case in paths; so does this, there.
+pub fn covers(a: str, b: str) -> bool {
+    let x = if std.os.target() is .Windows { bfe.text.folded(a) } else { std.bytes.of_str(a) }
+    let y = if std.os.target() is .Windows { bfe.text.folded(b) } else { std.bytes.of_str(b) }
+    y.len() >= x.len() && y.view_of()[0..x.len()].eq(x) && (y.len() == x.len() || y[x.len()] == '/')
+}
+
+test "a folder covers itself and what is inside it" {
+    assert covers("D:/a", "D:/a") && covers("D:/a", "D:/a/b") && !covers("D:/a", "D:/ab") && !covers("D:/a/b", "D:/a")
+}
+
+pub fn encode(s: State) -> str {
+    let out = if s.all { "bfe 1 all\n" } else { "bfe 1\n" }
+    for r in s.roots { out.push("root\t$r\n") }
+    for x in s.shards {
+        let ids: Vec<str> = ["$i" for i in x.dead]
+        out.push("shard\t${x.name}\t${std.text.join(ids, ",")}\n")
+    }
+    out.push("end\n")
+    out
+}
+
+/// Reads a state file. One without its last line was cut short and is refused.
+pub fn decode(text: str) -> Option<State> {
+    let s = State { roots: [], all: false, shards: [] }
+    let done = false
+    for l in text.lines() {
+        let p = l.split("\t")
+        if l == "bfe 1 all" { s.all = true }
+        if l == "end" { done = true }
+        if p.len() == 2 && p[0] == "root" { s.roots.push(p[1].clone()) }
+        if p.len() == 3 && p[0] == "shard" {
+            let dead: Vec<u64> = []
+            for x in p[2].split(",") {
+                if (try std.num.parse_u64(x)).ok() is .Some(n) { dead.push(n) }
+            }
+            s.shards.push(Live { name: p[1].clone(), dead })
+        }
+    }
+    if done { .Some(s) } else { .None }
+}
+
+test "state survives a round trip and a cut file is refused" {
+    let s = State { roots: ["D:/my docs"], all: true, shards: [Live { name: "a.bfe", dead: [3, 9] }, Live { name: "b.bfe", dead: [] }] }
+    let t = encode(s)
+    let .Some(b) = decode(t) else { assert false; return }
+    assert encode(b) == t && b.shards[0].dead == [3, 9]
+    assert decode(t[0..t.len() - 4]) is .None
+}
+
+pub fn load(dir: str) -> State needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("$dir/state")).ok() is .Some(t) {
+        if decode(t) is .Some(s) { return s }
+    }
+    State { roots: [], all: false, shards: [] }
+}
+
+pub struct Listing { pub dirs: Vec<str>, pub files: Vec<bfe.shard.Entry> }
+
+/// Lists one folder. Links are left out, so a loop cannot trap the walk.
+fn list(dir: str, all: bool) -> Listing needs { std.sys.Fs, bfe.win.Find } {
+    let got = Listing { dirs: [], files: [] }
+    if std.os.target() is .Windows {
+        bfe.win.list(dir, mut got)
+    } else {
+        for e in (try std.sys.Fs.list("$dir/")).ok() ?? [] {
+            if e.kind is .Dir { got.dirs.push(e.name.clone()) }
+            if e.kind is .File {
+                if (try std.sys.Fs.stat("$dir/${e.name}")).ok() is .Some(s) { got.files.push(bfe.shard.Entry { path: e.name.clone(), size: s.len, time: s.modified.ns }) }
+            }
+        }
+    }
+    let out = Listing { dirs: [], files: [] }
+    for d in got.dirs {
+        let low = std.text.from_utf8_lossy(bfe.text.folded(d))
+        if all || !SKIP.contains("|$low|") { out.dirs.push("$dir/$d") }
+    }
+    for f in got.files {
+        // Office's temporary lock files and Windows' own bookkeeping are never what anyone wants.
+        if all || !(f.path.starts_with("~$$") || f.path == "desktop.ini" || f.path == "Thumbs.db") {
+            out.files.push(bfe.shard.Entry { path: "$dir/${f.path}", size: f.size, time: f.time, online: f.online })
+        }
+    }
+    out
+}
+
+/// Every file under the roots.
+pub fn walk(roots: Vec<str>, all: bool) -> Vec<bfe.shard.Entry> needs { std.sys.Fs, std.tasks.Tasks, bfe.win.Find } {
+    let out: Vec<bfe.shard.Entry> = []
+    let level = roots.clone()
+    while level.len() > 0 {
+        let got = std.tasks.par_map_dynamic(level, 4, { d => list(d, all) })
+        level = []
+        for x in move got {
+            let Listing { dirs, files } = x
+            level.append_move(move dirs)
+            out.append_move(move files)
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+@derive(Copy)
+struct Span { from: u64, to: u64 }
+
+/// Cuts the files into shard-sized runs.
+fn spans(files: Vec<bfe.shard.Entry>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..files.len() {
+        let n = if bfe.shard.readable(files[i]) { files[i].size } else { 0 }
+        if i > from && (bytes + n > bfe.shard.MAX_TEXT || i - from >= bfe.shard.MAX_FILES) {
+            out.push(Span { from, to: i })
+            from = i
+            bytes = 0
+        }
+        bytes += n
+    }
+    if from < files.len() { out.push(Span { from, to: files.len() }) }
+    out
+}
+
+pub struct Report {
+    pub files: u64
+    pub added: u64
+    pub removed: u64
+    pub failed: u64
+}
+
+fn map_of(path: str) -> std.ReadMap from {} needs { std.sys.Fs } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+fn shut(move m: std.ReadMap) needs { std.sys.Fs } {
+    let _ = try std.ReadMap.close(move m)
+}
+
+/// Brings the index in line with the disk, reading only files that are new or changed.
+pub fn update(dir: str, move s: State) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bfe.win.Find } fails { std.sys.IoError } {
+    let files = walk(s.roots, s.all)
+    let at: Map<str, u64> = Map.new()
+    for i in 0..files.len() { at.insert(files[i].path.clone(), i) }
+    let known: Vec<bool> = Vec.filled<bool>(files.len(), false)
+    let rep = Report { files: files.len(), added: 0, removed: 0, failed: 0 }
+    let keep: Vec<Live> = []
+    let small: u64 = 0
+    for x in s.shards {
+        let m = map_of("$dir/${x.name}")
+        let d = m.view_of()
+        if bfe.shard.head(d) is .Some(h) {
+            let was: Vec<bool> = Vec.filled<bool>(h.files, false)
+            for i in x.dead {
+                if i < h.files { was[i] = true }
+            }
+            let dead: Vec<u64> = []
+            let mine: Vec<u64> = []
+            for f in 0..h.files {
+                let r = bfe.shard.row(d, h, f)
+                let hit = false
+                if !was[f] {
+                    if at.lookup(bfe.shard.path(d, r)) is .Some(i) {
+                        if files[i].size == r.size && files[i].stamp() == r.time && !known[i] {
+                            hit = true
+                            mine.push(i)
+                        }
+                    }
+                    if !hit { rep.removed += 1 }
+                }
+                if !hit { dead.push(f) }
+            }
+            // Shards that are mostly dead, or many tiny ones, are folded into new ones.
+            let tiny = h.text_len < 2097152 && h.files < 1000
+            if tiny { small += 1 }
+            if dead.len() * 3 < h.files && !(tiny && small > 6) {
+                for i in mine { known[i] = true }
+                keep.push(Live { name: x.name.clone(), dead })
+            }
+        }
+        shut(move m)
+    }
+    let fresh: Vec<bfe.shard.Entry> = []
+    for i in 0..files.len() {
+        if !known[i] { fresh.push(files[i].clone()) }
+    }
+    rep.added = fresh.len()
+    let stamp = std.sys.Clock.wall().ns
+    let cuts = spans(fresh)
+    let order: Vec<u64> = [i for i in 0..cuts.len()]
+    let names = std.tasks.par_map_dynamic(order, 1, { i =>
+        let name = "$stamp-$i.bfe"
+        let bytes = bfe.shard.build(fresh.view_of()[cuts[i].from..cuts[i].to])
+        if (try std.sys.Fs.write("$dir/$name", bytes)) is .Ok(_) { name } else { "" }
+    })
+    for n in names {
+        if n.is_empty() { rep.failed += 1 } else { keep.push(Live { name: n.clone(), dead: [] }) }
+    }
+    let next = State { roots: s.roots.clone(), all: s.all, shards: keep }
+    std.sys.write_text("$dir/state.new", encode(next))?
+    std.sys.Fs.rename("$dir/state.new", "$dir/state")?
+    let live: Set<str> = Set.new()
+    for x in next.shards { live.insert(x.name.clone()) }
+    for e in std.sys.Fs.list(dir)? {
+        // A shard another window still has open cannot go yet; the next update removes it.
+        if e.name.ends_with(".bfe") && !live.contains(e.name) { let _ = try std.sys.Fs.remove("$dir/${e.name}") }
+    }
+    rep
+}
+
+fn read_span(path: str, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let at = from
+    while at < to {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(1048576, to - at), mut buf)?
+        if n == 0 { break }
+        at += n
+    }
+}
+
+/// Reads the index through once, in order, so that Windows has it in memory before the first
+/// search. Jumping around a cold index on a spinning disk takes seconds. The tables that every
+/// search needs come first, then the texts.
+pub fn warm(dir: str) needs { std.sys.Fs } {
+    let s = load(dir)
+    for part in 0..2 {
+        for x in s.shards {
+            let p = "$dir/${x.name}"
+            let m = map_of(p)
+            let (split, end) = if bfe.shard.head(m.view_of()) is .Some(h) { (h.text, m.len()) } else { (0u64, 0u64) }
+            shut(move m)
+            let _ = if part == 0 { try read_span(p, 0, split) } else { try read_span(p, split, end) }
+        }
+    }
+}
+
+/// An index opened for searching.
+pub linear struct Index {
+    maps: Vec<std.ReadMap>
+    dead: Vec<Vec<bool>>
+}
+
+pub fn Index.open(dir: str) -> Index needs { std.sys.Fs } {
+    let s = load(dir)
+    let maps: Vec<std.ReadMap> = []
+    let dead: Vec<Vec<bool>> = []
+    for x in s.shards {
+        let m = map_of("$dir/${x.name}")
+        let n = if bfe.shard.head(m.view_of()) is .Some(h) { h.files } else { 0 }
+        let v: Vec<bool> = Vec.filled<bool>(n, false)
+        for i in x.dead {
+            if i < n { v[i] = true }
+        }
+        maps.push(move m)
+        dead.push(move v)
+    }
+    Index { maps, dead }
+}
+
+pub fn Index.close(move x: Index) needs { std.sys.Fs } {
+    let Index { maps, dead: _ } = x
+    for m in move maps { shut(move m) }
+}
+
+pub fn Index.search(x: Index, q: bfe.query.Query, keep: u64, now: i64) -> bfe.query.Part needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = [i for i in 0..x.maps.len()]
+    bfe.query.merge(std.tasks.par_map_dynamic(ids, 1, { i => bfe.query.search(x.maps[i].view_of(), i, x.dead[i], q, keep, now) }), keep)
+}
+
+pub struct Totals { pub files: u64, pub text: u64, pub disk: u64, pub shards: u64 }
+
+pub fn Index.totals(x: Index) -> Totals {
+    let t = Totals { files: 0, text: 0, disk: 0, shards: x.maps.len() }
+    for i in 0..x.maps.len() {
+        let d = x.maps[i].view_of()
+        t.disk += d.len()
+        if bfe.shard.head(d) is .Some(h) {
+            t.text += h.text_len
+            t.files += h.files
+            for b in x.dead[i] {
+                if b { t.files -= 1 }
+            }
+        }
+    }
+    t
+}
+
+/// The live files with text, one path to a line.
+pub fn Index.readable(x: Index) -> str {
+    let out = ""
+    for i in 0..x.maps.len() {
+        let d = x.maps[i].view_of()
+        if bfe.shard.head(d) is .Some(h) {
+            for f in 0..h.files {
+                let r = bfe.shard.row(d, h, f)
+                if r.len > 0 && !x.dead[i][f] {
+                    out.push(bfe.shard.path(d, r))
+                    out.push("\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One line of a file around a match.
+pub struct Line { pub number: u64, pub text: str }
+
+pub struct Item {
+    pub path: str
+    pub size: u64
+    pub time: i64
+    pub count: u64
+    pub lines: Vec<Line>
+}
+
+const BEFORE: u64 = 60
+const WIDTH: u64 = 220
+
+/// The details of one result, with up to three different lines.
+pub fn Index.item(x: Index, f: bfe.query.Found) -> Item {
+    let d = x.maps[f.shard].view_of()
+    let out = Item { path: "", size: 0, time: 0, count: f.count, lines: [] }
+    let .Some(h) = bfe.shard.head(d) else { return out }
+    let r = bfe.shard.row(d, h, f.file)
+    out.path = bfe.shard.path(d, r)
+    out.size = r.size
+    out.time = r.time
+    let end = r.text + r.len
+    let at = r.text
+    let number: u64 = 1
+    let last: u64 = 0
+    for p in [f.a, f.b, f.c] {
+        if p >= at && p < end && p > 0 && f.count > 0 {
+            while at < p {
+                let n = d.find_byte(at, p, '\n')
+                if n < p { number += 1 }
+                at = n + 1
+            }
+            if number != last {
+                last = number
+                let from = p
+                while from > r.text && d[from - 1] != '\n' && p - from < BEFORE { from -= 1 }
+                while from < p && (d[from] & 0xC0) == 0x80 { from += 1 }
+                let to = d.find_byte(p, std.num.min(end, from + WIDTH), '\n')
+                while to > p && to < end && (d[to] & 0xC0) == 0x80 { to -= 1 }
+                out.lines.push(Line { number, text: std.text.from_utf8_lossy(d[from..to]).trim() })
+            }
+            at = p
+        }
+    }
+    out
+}
+
+pub fn Index.path(x: Index, shard: u64, file: u64) -> Option<str> {
+    if shard >= x.maps.len() { return .None }
+    let d = x.maps[shard].view_of()
+    let .Some(h) = bfe.shard.head(d) else { return .None }
+    if file >= h.files { return .None }
+    .Some(bfe.shard.path(d, bfe.shard.row(d, h, file)))
+}
+
+pub struct Preview { pub number: u64, pub cut: bool, pub text: str }
+
+/// Up to `most` bytes of a file's text, starting a little before the match at `at`.
+pub fn Index.preview(x: Index, shard: u64, file: u64, at: u64, most: u64) -> Option<Preview> {
+    if shard >= x.maps.len() { return .None }
+    let d = x.maps[shard].view_of()
+    let .Some(h) = bfe.shard.head(d) else { return .None }
+    if file >= h.files { return .None }
+    let r = bfe.shard.row(d, h, file)
+    let end = r.text + r.len
+    let from = r.text
+    if at > r.text + most / 4 && at < end {
+        // Back up about a quarter page, then to a line start.
+        from = at - most / 4
+        while from > r.text && d[from - 1] != '\n' && at - from < most / 2 { from -= 1 }
+    }
+    let to = std.num.min(end, from + most)
+    let number: u64 = 1
+    for b in d[r.text..from] {
+        if b == '\n' { number += 1 }
+    }
+    .Some(Preview { number, cut: from > r.text || to < end, text: std.text.from_utf8_lossy(d[from..to]) })
+}

@@ -1,0 +1,84 @@
+/// A one-line text box.
+namespace bfe.edit
+
+pub struct Edit {
+    pub text: str
+    pub at: u64
+    /// The other end of the selection; equal to `at` when nothing is selected.
+    pub mark: u64
+}
+
+pub fn with(text: str) -> Edit { Edit { text: text.clone(), at: text.len(), mark: 0 } }
+
+/// Text with everything before the extension selected, as people expect when renaming.
+pub fn naming(name: str, dir: bool) -> Edit {
+    Edit { text: name.clone(), at: if dir { name.len() } else { bfe.format.stem(name).len() }, mark: 0 }
+}
+
+pub fn Edit.from(e: Edit) -> u64 { std.num.min(e.at, e.mark) }
+pub fn Edit.to(e: Edit) -> u64 { std.num.max(e.at, e.mark) }
+pub fn Edit.picked(e: Edit) -> str { e.text[e.from()..e.to()].clone() }
+
+pub fn Edit.insert(mut e: Edit, s: str) {
+    let a = e.from()
+    let b = e.to()
+    let tail = e.text[b..e.text.len()].clone()
+    let head = e.text[0..a].clone()
+    head.push(s)
+    e.at = head.len()
+    e.mark = e.at
+    head.push(tail)
+    e.text = head
+}
+
+fn before(s: str, i: u64) -> u64 { if i == 0 { 0 } else { s.floor_char_boundary(i - 1) } }
+
+fn after(s: str, i: u64) -> u64 {
+    let j = std.num.min(i + 1, s.len())
+    while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+    j
+}
+
+pub fn Edit.erase(mut e: Edit, forward: bool) {
+    if e.at == e.mark { e.mark = if forward { after(e.text, e.at) } else { before(e.text, e.at) } }
+    e.insert("")
+}
+
+/// `by`: -2 start, -1 left, 1 right, 2 end.
+pub fn Edit.move_to(mut e: Edit, by: i64, keep: bool) {
+    if !keep && e.at != e.mark && (by == -1 || by == 1) {
+        e.at = if by < 0 { e.from() } else { e.to() }
+    } else {
+        e.at = if by == -2 { 0 } else if by == 2 { e.text.len() } else if by < 0 { before(e.text, e.at) } else { after(e.text, e.at) }
+    }
+    if !keep { e.mark = e.at }
+}
+
+pub fn Edit.all(mut e: Edit) {
+    e.mark = 0
+    e.at = e.text.len()
+}
+
+test "typing replaces what is selected, and erasing takes whole letters" {
+    let e = naming("photo.jpg", false)
+    e.insert("é")
+    assert e.text == "é.jpg" && e.at == 2
+    e.erase(false)
+    assert e.text == ".jpg" && e.at == 0
+}
+
+test "renaming selects the name but not its extension" {
+    assert naming("photo.jpg", false).picked() == "photo"
+    assert naming("v1.2", true).picked() == "v1.2"
+}
+
+test "moving can select, and erasing nothing is harmless" {
+    let e = with("ab")
+    e.move_to(-2, false)
+    e.move_to(1, true)
+    assert e.picked() == "a"
+    e.all()
+    e.erase(true)
+    e.erase(true)
+    assert e.text == "" && e.at == 0
+}

@@ -1,0 +1,236 @@
+/// One immutable piece of the index: up to 32 MB of text with its file table and letter keys.
+///
+/// Layout, little-endian: a 64-byte header, 48 bytes per file, 4 bytes per segment (its file),
+/// `KEYS + 1` running totals, two bytes per posting (a segment number), all paths, all texts.
+/// Each text and path ends in a zero byte, so no match runs from one file into the next.
+namespace bfe.shard
+
+pub const SEG: u64 = 65536
+pub const MAX_TEXT: u64 = 33554432
+pub const MAX_FILES: u64 = 12000
+/// Bigger files are found by name only.
+pub const MAX_FILE: u64 = 16777216
+const HEAD: u64 = 64
+const ROW: u64 = 48
+const MAGIC: u64 = 0x3130304A4F484B
+
+pub struct Entry {
+    pub path: str
+    pub size: u64
+    pub time: i64
+    /// Not on this disk yet (OneDrive): found by name only.
+    pub online: bool = false
+}
+
+/// The stored time. File times are always even, so the last bit is free to say "online only",
+/// and a file gets read once it has been downloaded.
+pub fn Entry.stamp(e: Entry) -> i64 { if e.online { e.time | 1 } else { e.time } }
+
+const BINARY: str = " png jpg jpeg gif bmp ico webp avif heic tif tiff psd ai mp3 wav flac ogg m4a aac wma mp4 mkv avi mov wmv webm flv zip rar 7z gz tgz bz2 xz zst tar cab iso img dmg msi exe dll sys lib obj pdb o a so dylib pyc pyd class jar war apk woff woff2 ttf otf eot db sqlite sqlite3 mdf ldf bak bin dat pack idx node wasm nupkg vhd vhdx vmdk ost pst pdf doc xls ppt lnk cat winmd tlb res ilk ipch pch exp bfe "
+const OFFICE: str = " docx xlsx pptx docm xlsm pptm "
+const SECRET: str = " pem key pfx p12 kdbx ppk jks keystore "
+
+pub fn leaf(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+/// The lower-case extension, without its dot.
+pub fn ext(path: str) -> str {
+    let n = leaf(path)
+    let i = n.len()
+    while i > 0 && n.byte(i - 1) != '.' { i -= 1 }
+    if i <= 1 { return "" }
+    std.text.from_utf8_lossy(bfe.text.folded(n[i..n.len()]))
+}
+
+/// Files that usually hold passwords or keys: listed by name, never read.
+pub fn secret(path: str) -> bool {
+    let n = leaf(path)
+    n == ".env" || n.starts_with(".env.") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || n == ".npmrc" || n == ".pgpass" || n == ".netrc" || SECRET.contains(" ${ext(path)} ")
+}
+
+/// Whether the file is worth opening to look for text.
+pub fn readable(e: Entry) -> bool {
+    !e.online && e.size > 0 && e.size <= MAX_FILE && !BINARY.contains(" ${ext(e.path)} ") && !secret(e.path)
+}
+
+/// The file's text as UTF-8, or empty when it is binary.
+fn text_of(e: Entry, move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() >= 4 && raw[0] == 'P' && raw[1] == 'K' {
+        if OFFICE.contains(" ${ext(e.path)} ") { return bfe.office.read(raw) }
+        return []
+    }
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE { return bfe.text.from_utf16(raw, false) }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF { return bfe.text.from_utf16(raw, true) }
+    let n = std.num.min(raw.len(), 8192)
+    if raw.view_of().find_byte(0, n, 0) < n { return [] }
+    raw
+}
+
+/// Sets the bit of every three-letter key that starts in `d[from..to]`; `d[to + 1]` must exist.
+@overflow(wrap)
+fn mark(d: [u8], from: u64, to: u64, cls: [u8; 256], mut bits: [u64]) {
+    if from >= to { return }
+    let k = (cls[d[from].to_u64()].to_u64() << 6) | cls[d[from + 1].to_u64()].to_u64()
+    for c in d[from + 2..to + 2] {
+        k = ((k << 6) | cls[c.to_u64()].to_u64()) & 262143
+        bits[k >> 6] = bits[k >> 6] | (1u64 << (k & 63))
+    }
+}
+
+fn load(e: Entry) -> Vec<u8> needs { std.sys.Fs } {
+    if readable(e) && (try std.sys.Fs.read(e.path)).ok() is .Some(raw) { text_of(e, move raw) } else { [] }
+}
+
+/// How many files from `from` on to read together: enough to keep every core busy while virus
+/// scanners look at them, and at most about 8 MB unless one file alone is bigger.
+fn batch(files: [Entry], from: u64) -> u64 {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    while from + n < files.len() && n < 64 {
+        bytes += if readable(files[from + n]) { files[from + n].size } else { 0 }
+        if n > 0 && bytes > 8388608 { break }
+        n += 1
+    }
+    n
+}
+
+pub fn build(files: [Entry]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    let cls = bfe.text.classes()
+    let bits: Vec<u64> = Vec.filled<u64>(4096, 0)
+    let text = std.bytes.Bytes.with_capacity(1048576)
+    let paths = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.with_capacity(files.len() * ROW)
+    let owner: Vec<u32> = []
+    let keys: Vec<u32> = []
+    let ends: Vec<u64> = []
+    let totals: Vec<u32> = Vec.filled<u32>(bfe.text.KEYS + 1, 0)
+    let bodies: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for f in 0..files.len() {
+        if f == start + bodies.len() {
+            start = f
+            bodies = std.tasks.par_map_dynamic(files[f..f + batch(files, f)], 1, load)
+        }
+        let e = files[f].clone()
+        let body = bodies[f - start].view_of()
+        let at = text.len()
+        let len = body.len()
+        text.push_bytes(body)
+        text.push_byte(0)
+        rows.push_u32_le(paths.len().to_u32())
+        rows.push_u32_le(e.path.len().to_u32())
+        rows.push_u64_le(e.size)
+        rows.push_u64_le(std.num.max(e.stamp(), 0).to_u64())
+        rows.push_u64_le(at)
+        rows.push_u64_le(len)
+        rows.push_u64_le(owner.len())
+        paths.push_str(e.path)
+        paths.push_byte(0)
+        let s: u64 = 0
+        while s < len {
+            owner.push(f.to_u32())
+            if len >= 2 {
+                mark(text.view_of(), at + s, std.num.min(at + s + SEG + bfe.text.MAX_TERM, at + len - 1), cls, mut bits)
+                for w in 0..4096 {
+                    let x = bits[w]
+                    if x != 0 {
+                        bits[w] = 0
+                        while x != 0 {
+                            let k = w * 64 + x.trailing_zeros()
+                            keys.push(k.to_u32())
+                            totals[k + 1] += 1
+                            x = x & (x - 1)
+                        }
+                    }
+                }
+            }
+            ends.push(keys.len())
+            s += SEG
+        }
+    }
+    for k in 0..bfe.text.KEYS { totals[k + 1] += totals[k] }
+    let post: Vec<u16> = Vec.filled<u16>(keys.len(), 0)
+    let fill = totals.clone()
+    let i: u64 = 0
+    for s in 0..ends.len() {
+        while i < ends[s] {
+            let k = keys[i].to_u64()
+            post[fill[k].to_u64()] = s.to_u16()
+            fill[k] += 1
+            i += 1
+        }
+    }
+    let nseg = owner.len()
+    let a_owner = HEAD + files.len() * ROW
+    let a_keys = a_owner + nseg * 4
+    let a_post = a_keys + (bfe.text.KEYS + 1) * 4
+    let a_paths = a_post + post.len() * 2
+    let a_text = a_paths + paths.len() + bfe.text.PAD
+    let out = std.bytes.Bytes.with_capacity(a_text + text.len() + bfe.text.PAD)
+    out.push_u64_le(MAGIC)
+    out.push_u32_le(files.len().to_u32())
+    out.push_u32_le(nseg.to_u32())
+    for x in [a_owner, a_keys, a_post, a_paths, a_text, text.len()] { out.push_u64_le(x) }
+    out.push_bytes(rows)
+    for x in owner { out.push_u32_le(x) }
+    for x in totals { out.push_u32_le(x) }
+    for x in post { out.push_u16_le(x) }
+    out.push_bytes(paths)
+    out.resize(out.len() + bfe.text.PAD, 0)
+    out.push_bytes(text)
+    out.resize(out.len() + bfe.text.PAD, 0)
+    out.into_vec()
+}
+
+/// A checked look at a shard's bytes.
+@derive(Copy)
+pub struct Head {
+    pub files: u64
+    pub segs: u64
+    pub owner: u64
+    pub keys: u64
+    pub post: u64
+    pub paths: u64
+    pub text: u64
+    pub text_len: u64
+}
+
+/// Reads the header, or nothing when the bytes are not a whole shard.
+pub fn head(d: [u8]) -> Option<Head> {
+    if d.len() < HEAD || std.bytes.load_u64_le(d, 0) != MAGIC { return .None }
+    let h = Head { files: std.bytes.load_u32_le(d, 8).to_u64(), segs: std.bytes.load_u32_le(d, 12).to_u64(), owner: std.bytes.load_u64_le(d, 16), keys: std.bytes.load_u64_le(d, 24), post: std.bytes.load_u64_le(d, 32), paths: std.bytes.load_u64_le(d, 40), text: std.bytes.load_u64_le(d, 48), text_len: std.bytes.load_u64_le(d, 56) }
+    if h.text + h.text_len + bfe.text.PAD != d.len() { return .None }
+    .Some(h)
+}
+
+@derive(Copy)
+pub struct Row {
+    pub path: u64
+    pub path_len: u64
+    pub size: u64
+    pub time: i64
+    pub text: u64
+    pub len: u64
+    pub seg: u64
+}
+
+/// File `f`, with offsets counted from the start of the shard.
+@inline
+pub fn row(d: [u8], h: Head, f: u64) -> Row {
+    let p = HEAD + f * ROW
+    Row {
+        path: h.paths + std.bytes.load_u32_le(d, p).to_u64(), path_len: std.bytes.load_u32_le(d, p + 4).to_u64(),
+        size: std.bytes.load_u64_le(d, p + 8), time: std.bytes.load_u64_le(d, p + 16).to_i64(),
+        text: h.text + std.bytes.load_u64_le(d, p + 24), len: std.bytes.load_u64_le(d, p + 32), seg: std.bytes.load_u64_le(d, p + 40),
+    }
+}
+
+pub fn path(d: [u8], r: Row) -> str { std.text.from_utf8_lossy(d[r.path..r.path + r.path_len]) }
+
+test "names, extensions and secrets" {
+    assert leaf("D:/a/b.TXT") == "b.TXT" && ext("D:/a/b.TXT") == "txt" && ext("a/.gitignore") == ""
+    assert secret("x/.env.local") && secret("x/server.PEM") && !secret("x/env.ts")
+}

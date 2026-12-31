@@ -1,0 +1,299 @@
+/// What the window is showing. Input changes this, and drawing only reads it.
+namespace bfe.app
+
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// One view of one folder.
+pub struct Pane {
+    pub id: u64
+    pub path: str
+    pub folder: bfe.folder.Folder
+    /// The rows on show, in order; everything below that counts positions counts in this.
+    pub order: Vec<u64>
+    /// By row, not by position, so that sorting keeps the selection.
+    pub picked: Vec<bool>
+    pub sizes: Vec<u64>
+    pub cursor: u64
+    pub anchor: u64
+    pub top: i64
+    pub by: bfe.folder.By
+    pub down: bool
+    pub filter: str
+    pub grid: bool
+    pub back: Vec<str>
+    pub next: Vec<str>
+    /// The newest listing asked for; older answers are ignored.
+    pub gen: u64
+    pub busy: bool
+    pub ok: bool
+    /// Selected and scrolled to once it appears.
+    pub want: str
+}
+
+pub struct Tab { pub a: u64, pub b: u64, pub right: bool }
+
+pub struct Place { pub name: str, pub path: str, pub icon: u32 }
+pub struct Drive { pub letter: str, pub label: str, pub total: u64, pub free: u64, pub kind: u64 }
+
+@derive(Copy, Eq)
+pub enum Cmd {
+    Open, OpenTab, Cut, Copy, Paste, Delete, Rename, RenameMany, NewFolder, Undo, CopyPath, SelectAll, Refresh,
+    Fit, Jpeg, Png, Pictures, Join, Zip, Unzip, Checksum, Lockers, Duplicates, Tidy, Shelve, Shelf, ShelfCopy, ShelfMove, ShelfClear, Recent, Index, Sizes,
+    Split, Preview, Grid, Hidden, Terminal, Properties, More, OpenWith, Stop, NewTab, CloseTab, Palette, Search, Path, About,
+}
+
+/// What the text box in use is for.
+@derive(Copy, Eq)
+pub enum Typing { Nothing, Name, Path, Search, Filter, Palette, Ask }
+
+@derive(Copy, Eq)
+pub enum Question { None, Fit, RenameMany, Tidy, Locked, Delete, About }
+
+/// What is under the mouse.
+@derive(Copy, Eq)
+pub enum Act {
+    None
+    Tab(u64)
+    TabClose(u64)
+    Minimise
+    Maximise
+    Close
+    Back
+    Forward
+    Up
+    Crumb(u64)
+    Go(u64)
+    Drive(u64)
+    Row(u64, u64)
+    Space(u64)
+    Sort(u64, bfe.folder.By)
+    Bar(u64)
+    Do(Cmd)
+    Choose(u64)
+    Yes
+    No
+    Behind
+    Inside
+    CloseApp(u64)
+    Link(u64)
+}
+
+/// What the About box says: plain lines, and web addresses with the words shown for them.
+pub fn about() -> Vec<str> {
+    [
+        "Version 0.1, free and open source (MIT)",
+        "Made by Anas Nafees",
+        "https://www.anasnafees.com/\twww.anasnafees.com",
+        "https://www.linkedin.com/in/anas-nafees\tlinkedin.com/in/anas-nafees",
+    ]
+}
+
+pub struct Hit { pub area: bfe.draw.Box, pub act: Act }
+
+pub struct Shown { pub path: str, pub text: str, pub note: str, pub w: u64, pub h: u64 }
+
+pub struct App {
+    pub w: i64
+    pub h: i64
+    pub dpi: i64
+    pub maximised: bool
+    pub now: i64
+    pub zone: i64
+    pub panes: Vec<Pane>
+    pub tabs: Vec<Tab>
+    pub tab: u64
+    pub count: u64
+    pub places: Vec<Place>
+    pub drives: Vec<Drive>
+    pub setup: bfe.work.Setup
+    pub hidden: bool
+    pub preview: bool
+    pub typing: Typing
+    pub edit: bfe.edit.Edit
+    pub choice: u64
+    pub question: Question
+    pub asked: Vec<str>
+    pub note: str
+    pub mx: i64
+    pub my: i64
+    /// What the button went down on, and where, until it comes up.
+    pub held: Act
+    pub hx: i64
+    pub hy: i64
+    pub dragging: bool
+    pub band: u64
+    /// Where a drag from any program is hovering now.
+    pub over: Act
+    pub hits: Vec<Hit>
+    pub shelf: Vec<str>
+    pub undo: Vec<bfe.work.Undo>
+    pub toast: str
+    pub toast_bad: bool
+    pub toast_undo: bool
+    /// Undo was asked for while something was still running.
+    pub undo_next: bool
+    pub toast_until: u64
+    pub jobs: u64
+    /// How far a copy is, in thousandths, or 0 when none is running.
+    pub progress: u64
+    pub title: str
+    pub shown: Shown
+    pub known: Map<str, u64>
+    pub thumbs: Map<str, u64>
+    pub thumb_keys: Vec<str>
+    pub thumb_sizes: Vec<(u64, u64)>
+    pub thumb_next: u64
+    pub thumb_wait: u64
+    pub open: bool
+}
+
+pub fn pane(id: u64, path: str) -> Pane {
+    Pane { id, path: path.clone(), folder: bfe.folder.empty(path), order: [], picked: [], sizes: [], cursor: NONE, anchor: 0, top: 0, by: .Name, down: false, filter: "", grid: false, back: [], next: [], gen: 0, busy: true, ok: true, want: "" }
+}
+
+pub const THUMBS: u64 = 700
+
+pub fn new(setup: bfe.work.Setup, w: i64, h: i64, dpi: i64) -> App {
+    App {
+        w, h, dpi, maximised: false, now: 0, zone: 0, panes: [], tabs: [], tab: 0, count: 0, places: [], drives: [], setup: setup.clone(), hidden: false, preview: true, typing: .Nothing, edit: bfe.edit.with(""), choice: 0,
+        question: .None, asked: [], note: "", mx: -1, my: -1, held: .None, hx: 0, hy: 0, dragging: false, band: NONE, over: .None, hits: [], shelf: [], undo: [], toast: "", toast_bad: false, toast_undo: false, undo_next: false, toast_until: 0, jobs: 0, progress: 0, title: "",
+        shown: Shown { path: "", text: "", note: "", w: 0, h: 0 }, known: Map.new(), thumbs: Map.new(), thumb_keys: [], thumb_sizes: [], thumb_next: 0, thumb_wait: 0, open: true,
+    }
+}
+
+/// The position in `panes` of the pane that has the keyboard.
+pub fn App.active(a: App) -> u64 {
+    let t = a.tabs.get_view(a.tab)
+    if t is .Some(x) { a.find_pane(if x.right && x.b != 0 { x.b } else { x.a }) } else { 0 }
+}
+
+pub fn App.find_pane(a: App, id: u64) -> u64 {
+    for i in 0..a.panes.len() {
+        if a.panes[i].id == id { return i }
+    }
+    NONE
+}
+
+pub fn Pane.row(p: Pane, at: u64) -> u64 { if at < p.order.len() { p.order[at] } else { NONE } }
+
+/// Selected rows, in the order they are shown.
+pub fn Pane.chosen(p: Pane) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in p.order {
+        if r < p.picked.len() && p.picked[r] { out.push(r) }
+    }
+    out
+}
+
+pub fn Pane.paths(p: Pane) -> Vec<str> { [p.folder.full(r) for r in p.chosen()] }
+
+/// Whether this is a real folder, where things can be put.
+pub fn Pane.real(p: Pane) -> bool { !bfe.work.virtual(p.path) }
+
+pub fn title(path: str) -> str {
+    if path == "home:" { return "Home" }
+    if path == "recent:" { return "Recent files" }
+    if path == "shelf:" { return "Shelf" }
+    if path.starts_with("find:") {
+        let bar = (try path.find("|")).ok() ?? path.len()
+        return "Search: ${path[std.num.min(bar + 1, path.len())..path.len()]}"
+    }
+    if path.starts_with("same:") { return "Duplicates in ${bfe.format.leaf(path[5..path.len()])}" }
+    let n = bfe.format.leaf(path)
+    if n.is_empty() { path.clone() } else { n }
+}
+
+/// The real folder a pane belongs to: itself, or the one a search or duplicate list looked in.
+pub fn base(path: str) -> str {
+    if path.starts_with("find:") {
+        let bar = (try path.find("|")).ok() ?? path.len()
+        return path[5..bar].clone()
+    }
+    if path.starts_with("same:") { return path[5..path.len()].clone() }
+    if bfe.work.virtual(path) { "" } else { path.clone() }
+}
+
+pub struct Entry { pub cmd: Cmd, pub name: str, pub keys: str, pub icon: u32 }
+
+fn entry(cmd: Cmd, name: str, keys: str, icon: u32) -> Entry { Entry { cmd, name: name.clone(), keys: keys.clone(), icon } }
+
+/// Every command, in the order the palette offers them.
+pub fn commands() -> Vec<Entry> {
+    [
+        entry(.Fit, "Fit pictures under a file size...", "", 0xE73F), entry(.Pictures, "Make one PDF from pictures", "", 0xEA90), entry(.Join, "Join PDFs into one", "", 0xEA90),
+        entry(.Jpeg, "Convert pictures to JPG", "", 0xE8B9), entry(.Png, "Convert pictures to PNG", "", 0xE8B9), entry(.RenameMany, "Rename together...", "Ctrl+Shift+R", 0xE8AC),
+        entry(.Duplicates, "Find duplicate files here", "", 0xE8C8), entry(.Tidy, "Tidy up this folder...", "", 0xE771), entry(.Lockers, "Who is using this?", "", 0xE72E),
+        entry(.Shelve, "Put on the shelf", "Ctrl+B", 0xE7B8), entry(.Shelf, "Open the shelf", "", 0xE7B8), entry(.ShelfCopy, "Copy the shelf here", "", 0xE77F), entry(.ShelfMove, "Move the shelf here", "", 0xE8DE), entry(.ShelfClear, "Empty the shelf (files stay where they are)", "", 0xE711),
+        entry(.Zip, "Zip", "", 0xE7B8), entry(.Unzip, "Unzip here", "", 0xE7B8), entry(.Checksum, "Copy SHA-256 checksum", "", 0xE8EF), entry(.Recent, "Recent files", "", 0xE823),
+        entry(.Index, "Make the words inside this folder searchable", "", 0xE721), entry(.Sizes, "Work out folder sizes", "", 0xE9D2),
+        entry(.Open, "Open", "Enter", 0xE8E5), entry(.OpenTab, "Open in a new tab", "Ctrl+Enter", 0xE8A7), entry(.OpenWith, "Open with...", "", 0xE7AC), entry(.Cut, "Cut", "Ctrl+X", 0xE8C6), entry(.Copy, "Copy", "Ctrl+C", 0xE8C8), entry(.Paste, "Paste", "Ctrl+V", 0xE77F),
+        entry(.Delete, "Move to the Recycle Bin", "Delete", 0xE74D), entry(.Undo, "Undo", "Ctrl+Z", 0xE7A7), entry(.Rename, "Rename", "F2", 0xE8AC), entry(.NewFolder, "New folder", "Ctrl+Shift+N", 0xE8F4), entry(.CopyPath, "Copy path", "Ctrl+Shift+C", 0xE71B),
+        entry(.SelectAll, "Select everything", "Ctrl+A", 0xE8B3), entry(.Search, "Search this folder", "Ctrl+F", 0xE721), entry(.Path, "Type a path", "Ctrl+L", 0xE8AC), entry(.Stop, "Stop copying", "", 0xE71A), entry(.Refresh, "Refresh", "F5", 0xE72C),
+        entry(.Split, "Two folders side by side", "Ctrl+D", 0xE89A), entry(.Preview, "Preview panel", "Ctrl+P", 0xE8A1), entry(.Grid, "Pictures as a grid", "Ctrl+G", 0xF0E2), entry(.Hidden, "Show hidden files", "Ctrl+H", 0xE7B3),
+        entry(.NewTab, "New tab", "Ctrl+T", 0xE710), entry(.CloseTab, "Close tab", "Ctrl+W", 0xE711), entry(.Terminal, "Terminal here", "Ctrl+Shift+T", 0xE756), entry(.Properties, "Properties", "Alt+Enter", 0xE946), entry(.More, "More from Windows...", "Shift+F10", 0xE712),
+        entry(.About, "About Blood File Explorer", "", 0xE946),
+    ]
+}
+
+/// What is selected, in the terms commands care about.
+pub struct Pick { pub n: u64, pub pictures: bool, pub pdfs: bool, pub zips: bool, pub real: bool, pub base: bool, pub shelf: u64 }
+
+pub fn App.pick(a: App) -> Pick {
+    let i = a.active()
+    let out = Pick { n: 0, pictures: true, pdfs: true, zips: true, real: false, base: false, shelf: a.shelf.len() }
+    if i == NONE { return out }
+    out.real = a.panes[i].real()
+    out.base = !base(a.panes[i].path).is_empty()
+    for r in a.panes[i].chosen() {
+        out.n += 1
+        // Past this many, looking at every name would slow drawing down for nothing.
+        if out.n > 2000 { continue }
+        let k = bfe.format.kind(a.panes[i].folder.name(r), a.panes[i].folder.rows[r].is_dir())
+        if !(k is .Image) { out.pictures = false }
+        if !(k is .Pdf) { out.pdfs = false }
+        if !(k is .Archive) { out.zips = false }
+    }
+    if out.n == 0 {
+        out.pictures = false
+        out.pdfs = false
+        out.zips = false
+    }
+    out
+}
+
+/// Whether a command makes sense for what is selected.
+pub fn Pick.can(p: Pick, c: Cmd) -> bool {
+    match c {
+        .Fit | .Jpeg | .Png | .Pictures => p.pictures,
+        .Join => p.pdfs && p.n > 1,
+        .Unzip => p.zips,
+        .RenameMany => p.n > 1,
+        .Rename | .OpenWith => p.n == 1,
+        .Open | .Cut | .Copy | .Delete | .CopyPath | .Lockers | .Shelve | .Zip | .Checksum | .Properties | .More => p.n > 0,
+        .Paste | .NewFolder | .Tidy | .Sizes => p.real,
+        .Terminal | .Duplicates | .Index | .Search => p.base,
+        .ShelfCopy | .ShelfMove => p.real && p.shelf > 0,
+        .Shelf | .ShelfClear => p.shelf > 0,
+        _ => true,
+    }
+}
+
+/// The palette's entries for what has been typed; every typed word must appear.
+pub fn App.offers(a: App) -> Vec<Entry> {
+    let p = a.pick()
+    let words = bfe.text.folded(a.edit.text).to_str() ?? ""
+    let first: Vec<Entry> = []
+    let out: Vec<Entry> = []
+    for e in commands() {
+        if !p.can(e.cmd) { continue }
+        let all = true
+        for w in words.split(" ") {
+            if !bfe.folder.holds(std.bytes.of_str(e.name), std.bytes.of_str(w)) { all = false }
+        }
+        if !all { continue }
+        // A name that begins with what was typed is what was meant.
+        if words.len() > 0 && std.text.from_utf8_lossy(bfe.text.folded(e.name)).starts_with(words.trim()) { first.push(e.clone()) } else { out.push(e.clone()) }
+    }
+    first.append_move(move out)
+    first
+}

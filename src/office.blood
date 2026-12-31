@@ -1,0 +1,84 @@
+/// The words inside .docx, .xlsx and .pptx files, which are zip archives of XML.
+namespace bfe.office
+
+/// Refuses to unpack more than this from one part, so a crafted file cannot fill memory.
+const MAX_PART: u64 = 33554432
+
+fn u16_at(d: [u8], i: u64) -> u64 { std.bytes.load_u16_le(d, i).to_u64() }
+fn u32_at(d: [u8], i: u64) -> u64 { std.bytes.load_u32_le(d, i).to_u64() }
+
+fn wanted(name: str) -> bool {
+    if !name.ends_with(".xml") { return false }
+    name == "word/document.xml" || name == "word/footnotes.xml" || name.starts_with("word/header") || name.starts_with("word/footer") || name == "xl/sharedStrings.xml" || name.starts_with("ppt/slides/slide") || name.starts_with("ppt/notesSlides/")
+}
+
+/// Adds the text of `xml` to `out`, one line per paragraph, cell or line break.
+fn strip(xml: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < xml.len() {
+        let b = xml[i]
+        if b == '<' {
+            let e = xml.find_byte(i, xml.len(), '>')
+            let t = xml[i..e]
+            if t.eq(b"</w:p") || t.eq(b"</a:p") || t.eq(b"</si") || t.eq(b"<w:br/") { out.push('\n') }
+            if t.eq(b"<w:tab/") || t.eq(b"</w:tc") { out.push(' ') }
+            i = e + 1
+        } else if b == '&' {
+            let e = xml.find_byte(i, std.num.min(xml.len(), i + 12), ';')
+            let t = xml[i..e]
+            if t.eq(b"&amp") { out.push('&') } else if t.eq(b"&lt") { out.push('<') } else if t.eq(b"&gt") { out.push('>') } else if t.eq(b"&quot") { out.push('"') } else if t.eq(b"&apos") { out.push('\'') } else { out.push(' ') }
+            i = e + 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out.push('\n')
+}
+
+/// The text of an Office file, or nothing when it is damaged, encrypted or not one.
+pub fn read(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.len() < 22 { return out }
+    let e = d.len() - 22
+    let floor = if d.len() > 66000 { d.len() - 66000 } else { 0 }
+    while u32_at(d, e) != 0x06054b50 {
+        if e == floor { return out }
+        e -= 1
+    }
+    let n = u16_at(d, e + 10)
+    let p = u32_at(d, e + 16)
+    for _ in 0..n {
+        if p + 46 > d.len() || u32_at(d, p) != 0x02014b50 { return out }
+        let nlen = u16_at(d, p + 28)
+        if p + 46 + nlen > d.len() { return out }
+        let name = std.text.from_utf8_lossy(d[p + 46..p + 46 + nlen])
+        if wanted(name) {
+            let how = u16_at(d, p + 10)
+            let size = u32_at(d, p + 20)
+            let at = u32_at(d, p + 42)
+            if at + 30 <= d.len() {
+                let start = at + 30 + u16_at(d, at + 26) + u16_at(d, at + 28)
+                if start + size <= d.len() {
+                    let raw = d[start..start + size]
+                    if how == 0 { strip(raw, mut out) }
+                    if how == 8 && (try std.compress.deflate.inflate_raw(raw, MAX_PART)).ok() is .Some(x) { strip(x, mut out) }
+                }
+            }
+        }
+        p += 46 + nlen + u16_at(d, p + 30) + u16_at(d, p + 32)
+    }
+    out
+}
+
+test "XML becomes plain lines" {
+    let out: Vec<u8> = []
+    strip("<w:p><w:r><w:t>Tom &amp; Ann</w:t></w:r></w:p><w:p><w:t>Two</w:t></w:p>", mut out)
+    assert out.to_str()? == "Tom & Ann\nTwo\n\n"
+}
+
+test "damaged archives give nothing" {
+    assert read(b"PK").len() == 0
+    let junk: Vec<u8> = Vec.filled<u8>(3000, 80)
+    assert read(junk).len() == 0
+}

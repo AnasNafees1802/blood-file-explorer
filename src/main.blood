@@ -1,0 +1,173 @@
+/// Blood File Explorer: a small, fast file manager with the everyday tools built in.
+/// Copyright (c) 2026 Anas Nafees, https://www.anasnafees.com/. MIT License.
+namespace bfe.main
+
+bundle Os = { std.sys.Fs, std.sys.Clock, bfe.win.Find, bfe.win.Host }
+
+fn places(s: str) -> Vec<bfe.app.Place> {
+    let out: Vec<bfe.app.Place> = [bfe.app.Place { name: "Home", path: "home:", icon: 0xE80F }, bfe.app.Place { name: "Recent files", path: "recent:", icon: 0xE823 }, bfe.app.Place { name: "Shelf", path: "shelf:", icon: 0xE7B8 }]
+    for l in s.lines() {
+        let p = l.split("\t")
+        if p.len() != 2 || p[0] == "Settings" { continue }
+        let icon: u32 = if p[0] == "Home" { 0xE77B } else if p[0] == "Desktop" { 0xE7F4 } else if p[0] == "Downloads" { 0xE896 } else if p[0] == "Documents" { 0xE8A5 } else if p[0] == "Pictures" { 0xE8B9 } else if p[0] == "Videos" { 0xE714 } else { 0xE8D6 }
+        out.push(bfe.app.Place { name: if p[0] == "Home" { "Personal" } else { p[0].clone() }, path: p[1].clone(), icon })
+    }
+    out
+}
+
+fn drives() -> Vec<bfe.app.Drive> needs { bfe.win.Host } {
+    let out: Vec<bfe.app.Drive> = []
+    for l in bfe.win.drives().lines() {
+        let p = l.split("\t")
+        if p.len() != 5 { continue }
+        let total = (try std.num.parse_u64(p[2])).ok() ?? 0
+        let free = (try std.num.parse_u64(p[3])).ok() ?? 0
+        let kind = (try std.num.parse_u64(p[4])).ok() ?? 0
+        let label = if !p[1].is_empty() { p[1].clone() } else if kind == 2 { "USB drive" } else if kind == 4 { "Network" } else { "Local disk" }
+        out.push(bfe.app.Drive { letter: "${p[0]}:", label, total, free, kind })
+    }
+    out
+}
+
+/// Where the everyday folders and this app's own settings are.
+fn setup(list: str, home: Option<str>) -> bfe.work.Setup {
+    let out = bfe.work.Setup { home: "", recent: [] }
+    for l in list.lines() {
+        let p = l.split("\t")
+        if p.len() != 2 { continue }
+        if p[0] == "Settings" { out.home = "${p[1]}/Blood File Explorer" } else if p[0] == "Desktop" || p[0] == "Downloads" || p[0] == "Documents" || p[0] == "Pictures" { out.recent.push(p[1].clone()) }
+    }
+    if home is .Some(h) { out.home = bfe.db.clean(h) }
+    out
+}
+
+/// The open tabs, the shelf and the view settings, one to a line.
+fn encode(a: bfe.app.App) -> str {
+    let out = "bfe 1\npreview\t${a.preview}\nhidden\t${a.hidden}\ntab\t${a.tab}\n"
+    for t in a.tabs {
+        let i = a.find_pane(t.a)
+        if i != bfe.app.NONE { out.push("open\t${a.panes[i].path}\t${a.panes[i].grid}\n") }
+    }
+    for s in a.shelf { out.push("shelf\t$s\n") }
+    out
+}
+
+fn restore(mut a: bfe.app.App, bus: bfe.work.Bus, text: str) needs { std.sys.Clock, bfe.win.Host } {
+    let tab: u64 = 0
+    for l in text.lines() {
+        let p = l.split("\t")
+        if p.len() < 2 { continue }
+        if p[0] == "preview" { a.preview = p[1] == "true" }
+        if p[0] == "hidden" { a.hidden = p[1] == "true" }
+        if p[0] == "tab" { tab = (try std.num.parse_u64(p[1])).ok() ?? 0 }
+        if p[0] == "shelf" { a.shelf.push(p[1].clone()) }
+        if p[0] == "open" && p.len() == 3 {
+            bfe.act.new_tab(mut a, bus, if p[1].starts_with("same:") { "home:" } else { p[1].clone() })
+            a.panes[a.panes.len() - 1].grid = p[2] == "true"
+        }
+    }
+    if tab < a.tabs.len() { a.tab = tab }
+}
+
+fn event(mut a: bfe.app.App, bus: bfe.work.Bus, e: Vec<i32>) needs { std.sys.Clock, bfe.win.Host } {
+    let k = e[0]
+    let x = e[1].to_i64()
+    let y = e[2].to_i64()
+    let n = e[3].to_i64()
+    let m = e[5].to_i64()
+    if k == 1 {
+        a.w = e[6].to_i64()
+        a.h = e[7].to_i64()
+        a.dpi = n
+        a.maximised = e[4] == 1
+        for i in 0..a.panes.len() { a.panes[i].top = std.num.clamp(a.panes[i].top, 0, std.num.max(a.panes[i].top, 0)) }
+    }
+    if k == 2 { bfe.act.moved(mut a, x, y, n == 1) }
+    if k == 3 { bfe.act.down(mut a, bus, x, y, n, e[4].to_i64(), m) }
+    if k == 4 { bfe.act.released(mut a, bus, x, y, n, m) }
+    if k == 5 { bfe.act.wheel(mut a, x, y, n) }
+    if k == 6 { bfe.act.key(mut a, bus, n, m) }
+    if k == 7 { bfe.act.char(mut a, bus, n, m) }
+    if k == 8 { a.open = false }
+    if k == 10 { bfe.act.dropped(mut a, bus, x, y, n, bfe.win.payload()) }
+    if k == 11 { bfe.act.hover(mut a, x, y) }
+    if k == 12 {
+        a.mx = -1
+        a.my = -1
+    }
+    if k == 14 { bfe.act.changed(mut a, bus, n) }
+    if k == 15 { a.drives = drives() }
+}
+
+/// Keeps the name on the taskbar up to date: where the window is, and whether it is working.
+fn title(mut a: bfe.app.App) needs { bfe.win.Host } {
+    let i = a.active()
+    if a.panes[i].busy { return }
+    let t = "${if a.jobs > 0 { "Working - " } else { "" }}${bfe.app.title(a.panes[i].path)} - Blood File Explorer"
+    if t == a.title { return }
+    bfe.win.Host.title(t)
+    a.title = t
+}
+
+/// The window's own loop. It sleeps until something happens, so an idle window costs nothing.
+fn window(bus: bfe.work.Bus, s: bfe.work.Setup, list: str, start: Vec<str>, size: Vec<i32>) needs { bfe.main.Os } {
+    let a = bfe.app.new(s, size[0].to_i64(), size[1].to_i64(), size[2].to_i64())
+    a.places = places(list)
+    a.drives = drives()
+    a.zone = bfe.win.Host.utc_minutes().to_i64()
+    if start.len() > 0 { for p in start { bfe.act.new_tab(mut a, bus, bfe.db.clean(p)) } } else { restore(mut a, bus, (try std.sys.Fs.read_text("${s.home}/settings")).ok() ?? "") }
+    if a.tabs.len() == 0 { bfe.act.new_tab(mut a, bus, "home:") }
+    let e: Vec<i32> = Vec.filled<i32>(8, 0)
+    let first = true
+    while a.open {
+        a.now = std.sys.Clock.wall().ns
+        bfe.act.after(mut a, bus)
+        let all = bus.total.load(.Acquire)
+        a.progress = if all > 0 { std.num.clamp(bus.moved.load(.Acquire) / std.num.max(1, all / 1000), 1, 1000) } else { 0 }
+        bfe.win.Host.present(bfe.view.build(mut a))
+        title(mut a)
+        if first {
+            bfe.win.Host.window(0)
+            first = false
+        }
+        let wait: u32 = if a.progress > 0 { 100 } else if a.toast.is_empty() && a.jobs == 0 { 60000 } else { 500 }
+        let got = bfe.win.Host.wait(mut e, wait)
+        while got == 1 {
+            event(mut a, bus, e)
+            got = if a.open { bfe.win.Host.wait(mut e, 0) } else { 0 }
+        }
+        while bus.done.try_recv().ok() is .Some(d) { bfe.act.done(mut a, bus, move d) }
+        if !a.toast.is_empty() && std.sys.Clock.now() > a.toast_until { a.toast = "" }
+    }
+    if start.len() == 0 {
+        let _ = try std.sys.Fs.make_dir_all(s.home)
+        let _ = try std.sys.write_text("${s.home}/settings", encode(a))
+    }
+    bus.close()
+    bfe.win.Host.window(3)
+}
+
+fn run(start: Vec<str>, home: Option<str>) needs { bfe.main.Os, std.tasks.Tasks } {
+    let size: Vec<i32> = Vec.filled<i32>(3, 0)
+    bfe.win.Host.open(1180, 740, mut size)
+    let list = bfe.win.places()
+    let s = setup(list, home)
+    let bus = bfe.work.Bus.new()
+    let _ = all {
+        window(bus, s, list, start, size),
+        bfe.work.serve(bus, bus.quick, s),
+        bfe.work.serve(bus, bus.thumbs, s),
+        bfe.work.serve(bus, bus.sizes, s),
+        bfe.work.serve(bus, bus.find, s),
+        bfe.work.serve(bus, bus.heavy, s),
+        bfe.work.serve(bus, bus.heavy, s),
+    }
+    bfe.work.Bus.free(move bus)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, bfe.win.Find, bfe.win.Host } {
+        run(std.os.args(), std.sys.Env.var("BFE_HOME"))
+        0
+    }
+}

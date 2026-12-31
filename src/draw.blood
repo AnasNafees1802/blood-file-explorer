@@ -1,0 +1,135 @@
+/// The colours, and the list of drawing commands the window replays. Nothing here touches the
+/// screen, so a whole frame can be built and checked in a test.
+namespace bfe.draw
+
+pub const BACK: u32 = 0xFF12090B
+pub const SIDE: u32 = 0xFF180C0F
+pub const PANEL: u32 = 0xFF1D0F12
+pub const RAISED: u32 = 0xFF2A151A
+pub const HOVER: u32 = 0xFF321A20
+pub const LINE: u32 = 0xFF331A20
+pub const EDGE: u32 = 0xFF5B2A34
+pub const TEXT: u32 = 0xFFF6ECEE
+pub const SOFT: u32 = 0xFFC9B0B5
+pub const DIM: u32 = 0xFF967B81
+pub const BLOOD: u32 = 0xFFB3121D
+pub const BRIGHT: u32 = 0xFFE5333F
+pub const PICKED: u32 = 0xFF551019
+pub const PICKED_DIM: u32 = 0xFF35141A
+pub const WARN: u32 = 0xFFF2A65A
+
+pub const BODY: u32 = 0
+pub const BOLD: u32 = 1
+pub const SMALL: u32 = 2
+pub const HEAD: u32 = 3
+pub const TITLE: u32 = 4
+pub const ICON: u32 = 5
+pub const ICON_SMALL: u32 = 6
+pub const ICON_BIG: u32 = 7
+pub const MONO: u32 = 8
+pub const TAG: u32 = 9
+pub const ICON_HUGE: u32 = 10
+
+@derive(Copy)
+pub struct Box { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+pub fn at(x: i64, y: i64, w: i64, h: i64) -> Box { Box { x, y, w, h } }
+pub fn Box.has(b: Box, x: i64, y: i64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+pub fn Box.inset(b: Box, n: i64) -> Box { Box { x: b.x + n, y: b.y + n, w: b.w - 2 * n, h: b.h - 2 * n } }
+
+pub struct Pen {
+    pub out: std.bytes.Bytes
+    pub dpi: i64
+}
+
+pub fn pen(dpi: i64) -> Pen { Pen { out: std.bytes.Bytes.new(), dpi } }
+
+/// A length in design units, as pixels on this screen.
+pub fn Pen.px(p: Pen, n: i64) -> i64 { n * p.dpi / 96 }
+
+fn num(mut p: Pen, n: i64) { p.out.push_u32_le((n & 0xFFFFFFFF).to_u32()) }
+
+fn box(mut p: Pen, op: i64, b: Box) {
+    num(mut p, op)
+    num(mut p, b.x)
+    num(mut p, b.y)
+    num(mut p, b.w)
+    num(mut p, b.h)
+}
+
+pub fn Pen.clip(mut p: Pen, b: Box) { box(mut p, 1, b) }
+pub fn Pen.unclip(mut p: Pen) { box(mut p, 1, at(0, 0, 0, 0)) }
+
+pub fn Pen.fill(mut p: Pen, b: Box, c: u32) {
+    box(mut p, 2, b)
+    p.out.push_u32_le(c)
+}
+
+pub fn Pen.round(mut p: Pen, b: Box, r: i64, c: u32) {
+    box(mut p, 3, b)
+    num(mut p, r)
+    p.out.push_u32_le(c)
+}
+
+pub fn Pen.border(mut p: Pen, b: Box, r: i64, c: u32) {
+    box(mut p, 4, b)
+    num(mut p, r)
+    p.out.push_u32_le(c)
+}
+
+fn write(mut p: Pen, b: Box, font: u32, c: u32, flags: i64, s: str) {
+    if s.is_empty() || b.w <= 0 { return }
+    box(mut p, 5, b)
+    p.out.push_u32_le(font)
+    p.out.push_u32_le(c)
+    num(mut p, flags)
+    p.out.push_u32_le(s.len().to_u32())
+    p.out.push_str(s)
+    while p.out.len() % 4 != 0 { p.out.push_byte(0) }
+}
+
+/// Text that ends in "..." when it does not fit.
+pub fn Pen.text(mut p: Pen, b: Box, font: u32, c: u32, s: str) { write(mut p, b, font, c, 0, s) }
+pub fn Pen.center(mut p: Pen, b: Box, font: u32, c: u32, s: str) { write(mut p, b, font, c, 1, s) }
+pub fn Pen.right(mut p: Pen, b: Box, font: u32, c: u32, s: str) { write(mut p, b, font, c, 2, s) }
+/// Text cut at the box's edge, for boxes being typed in.
+pub fn Pen.plain(mut p: Pen, b: Box, font: u32, c: u32, s: str) { write(mut p, b, font, c, 4, s) }
+
+pub fn Pen.icon(mut p: Pen, b: Box, font: u32, c: u32, glyph: u32) {
+    let v: Vec<u8> = []
+    bfe.text.push_char(mut v, glyph)
+    write(mut p, b, font, c, 1, std.text.from_utf8_lossy(v))
+}
+
+pub fn Pen.image(mut p: Pen, id: u64, b: Box) {
+    num(mut p, 6)
+    p.out.push_u32_le(id.to_u32())
+    num(mut p, b.x)
+    num(mut p, b.y)
+    num(mut p, b.w)
+    num(mut p, b.h)
+}
+
+pub fn Pen.fade(mut p: Pen, b: Box, from: u32, to: u32) {
+    box(mut p, 7, b)
+    p.out.push_u32_le(from)
+    p.out.push_u32_le(to)
+}
+
+/// Where the window can be dragged, and where its maximise button is.
+pub fn Pen.handle(mut p: Pen, b: Box) { box(mut p, 8, b) }
+pub fn Pen.maximise(mut p: Pen, b: Box) { box(mut p, 9, b) }
+
+pub fn Pen.drop(mut p: Pen, x: i64, y: i64, size: i64, c: u32) {
+    num(mut p, 10)
+    num(mut p, x)
+    num(mut p, y)
+    num(mut p, size)
+    p.out.push_u32_le(c)
+}
+
+pub fn Pen.shadow(mut p: Pen, b: Box, r: i64, size: i64) {
+    box(mut p, 11, b)
+    num(mut p, r)
+    num(mut p, size)
+}

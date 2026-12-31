@@ -1,0 +1,193 @@
+/// Everything asked of Windows. `Find` lists folders; `Host` is the C layer in native/.
+namespace bfe.win
+
+shareable extern service Find {
+    fn first(@ptr name: [u16], level: i32, @ptr mut data: [u8], op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn next(handle: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW";
+    fn shut(handle: u64) -> i32 = "FindClose";
+}
+
+shareable extern service Host {
+    fn open(w: i32, h: i32, @ptr mut out: [i32]) = "host_open";
+    fn wait(@ptr mut event: [i32], ms: u32) -> i32 = "host_wait";
+    fn payload(mut out: [u8]) -> u64 = "host_payload";
+    fn wake() = "host_wake";
+    fn present(list: [u8]) = "host_present";
+    fn paint_us() -> i32 = "host_paint_us";
+    fn measure(font: i32, text: [u8]) -> i32 = "host_measure";
+    fn window(what: i32) = "host_window";
+    fn title(text: [u8]) = "host_title";
+    fn utc_minutes() -> i32 = "host_utc_minutes";
+    fn transfer(kind: i32, list: [u8], dest: [u8]) -> i32 = "host_transfer";
+    fn transfer_log(mut out: [u8]) -> u64 = "host_transfer_log";
+    fn rename(from: [u8], to: [u8]) -> i32 = "host_rename";
+    fn copy(from: [u8], to: [u8]) -> i32 = "host_copy";
+    fn drop_folder(path: [u8]) -> i32 = "host_drop_folder";
+    fn make_folder(path: [u8]) -> i32 = "host_make_folder";
+    fn run(verb: i32, path: [u8]) -> i32 = "host_run";
+    fn command(show: i32, line: [u8], dir: [u8]) -> i32 = "host_command";
+    fn clip_set(effect: i32, text: [u8]) -> i32 = "host_clip_set";
+    fn clip_get(mut out: [u8]) -> u64 = "host_clip_get";
+    fn window_job(kind: i32, x: i32, y: i32, list: [u8]) = "host_window_job";
+    fn thumbnail(id: i32, path: [u8], size: i32, icon: i32) -> i32 = "host_thumbnail";
+    fn encode(path: [u8], most: i32, format: i32, quality: i32) -> i32 = "host_encode";
+    fn picture(mut out: [u8]) -> u64 = "host_picture";
+    fn lockers(list: [u8], mut out: [u8]) -> u64 = "host_lockers";
+    fn ask_close(pid: u32) = "host_ask_close";
+    fn drives(mut out: [u8]) -> u64 = "host_drives";
+    fn places(mut out: [u8]) -> u64 = "host_places";
+    fn watch(slot: i32, path: [u8]) = "host_watch";
+}
+
+const DATA: u64 = 592
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// 1601 to 1970, in steps of 100 ns.
+const EPOCH: i64 = 116444736000000000
+
+fn u32_at(d: [u8], i: u64) -> u64 { std.bytes.load_u32_le(d, i).to_u64() }
+
+/// Adds the zero-ended UTF-16 name at `d[i..]` to `out` as UTF-8.
+fn push_name(d: [u8], from: u64, mut out: Vec<u8>) {
+    let i = from
+    while i < 564 {
+        let u = std.bytes.load_u16_le(d, i).to_u32()
+        if u == 0 { return }
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i < 564 {
+            let w = std.bytes.load_u16_le(d, i).to_u32()
+            if w >= 0xDC00 && w < 0xE000 {
+                i += 2
+                u = 0x10000 + ((u - 0xD800) << 10) + (w - 0xDC00)
+            }
+        }
+        bfe.text.push_char(mut out, u)
+    }
+}
+
+fn pattern(dir: str) -> Vec<u16> {
+    let d = dir.replace("/", "\\")
+    let unc = d.starts_with("\\\\")
+    std.sys.utf8_to_utf16_nul(if unc { "$d\\*" } else { "\\\\?\\$d\\*" })
+}
+
+/// Reads one folder in a single pass. Returns false when it cannot be opened.
+pub fn read(dir: str, mut out: bfe.folder.Folder) -> bool needs { Find } {
+    let d: Vec<u8> = Vec.filled<u8>(DATA, 0)
+    // Level 1 leaves out the old 8.3 names; flag 2 fetches in large batches.
+    let h = Find.first(pattern(dir), 1, mut d, 0, 0, 2)
+    if h == NONE { return false }
+    loop {
+        let attr = u32_at(d, 0)
+        let dot = d[44] == '.' && d[45] == 0 && ((d[46] == 0 && d[47] == 0) || (d[46] == '.' && d[47] == 0 && d[48] == 0 && d[49] == 0))
+        if !dot {
+            let at = out.names.len()
+            push_name(d, 44, mut out.names)
+            let tag = u32_at(d, 36)
+            let link = (attr & 0x400) != 0 && (tag == 0xA000000C || tag == 0xA0000003)
+            let time = ((u32_at(d, 24) << 32) | u32_at(d, 20)).to_i64()
+            let flags = (if (attr & 0x10) != 0 { bfe.folder.DIR } else { 0u32 }) | (if (attr & 6) != 0 { bfe.folder.HIDDEN } else { 0u32 }) | (if link { bfe.folder.LINK } else { 0u32 }) | (if (attr & 0x441000) != 0 { bfe.folder.ONLINE } else { 0u32 })
+            out.rows.push(bfe.folder.Row { at, len: (out.names.len() - at).to_u32(), flags, size: (u32_at(d, 28) << 32) | u32_at(d, 32), time: if time == 0 { 0 } else { (time - EPOCH) * 100 } })
+        }
+        if Find.next(h, mut d) == 0 { break }
+    }
+    let _ = Find.shut(h)
+    true
+}
+
+/// The same, in the form the search index wants. Links are left out, so a loop cannot trap it.
+pub fn list(dir: str, mut out: bfe.db.Listing) needs { Find } {
+    let f = bfe.folder.empty(dir)
+    let _ = read(dir, mut f)
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        if (r.flags & bfe.folder.LINK) == 0 {
+            if r.is_dir() { out.dirs.push(f.name(i)) } else {
+                out.files.push(bfe.shard.Entry { path: f.name(i), size: r.size, time: r.time, online: (r.flags & bfe.folder.ONLINE) != 0 })
+            }
+        }
+    }
+}
+
+pub fn lines(paths: Vec<str>) -> str { std.text.join(paths, "\n") }
+
+/// Asks a C function that fills a buffer, growing the buffer until the answer fits.
+pub fn drives() -> str needs { Host } {
+    let b: Vec<u8> = Vec.filled<u8>(16384, 0)
+    let n = Host.drives(mut b)
+    std.text.from_utf8_lossy(b.view_of()[0..std.num.min(n, b.len())])
+}
+
+pub fn places() -> str needs { Host } {
+    let b: Vec<u8> = Vec.filled<u8>(16384, 0)
+    let n = Host.places(mut b)
+    std.text.from_utf8_lossy(b.view_of()[0..std.num.min(n, b.len())])
+}
+
+pub fn payload() -> str needs { Host } {
+    let none: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled<u8>(Host.payload(mut none), 0)
+    let _ = Host.payload(mut b)
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn clipboard() -> str needs { Host } {
+    let none: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled<u8>(Host.clip_get(mut none), 0)
+    let n = Host.clip_get(mut b)
+    if n > b.len() { return "" }
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn lockers(paths: Vec<str>) -> str needs { Host } {
+    let b: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let n = Host.lockers(lines(paths), mut b)
+    std.text.from_utf8_lossy(b.view_of()[0..std.num.min(n, b.len())])
+}
+
+/// What one transfer did: whether it finished, and each item's old and new place.
+pub struct Moved { pub code: i32, pub pairs: Vec<(str, str)> }
+
+pub const COPY: i32 = 1
+pub const MOVE: i32 = 2
+pub const RECYCLE: i32 = 3
+pub const PLACE: i32 = 4
+
+pub fn transfer(kind: i32, paths: Vec<str>, dest: str) -> Moved needs { Host } {
+    let code = Host.transfer(kind, lines(paths), dest)
+    let none: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled<u8>(Host.transfer_log(mut none), 0)
+    let _ = Host.transfer_log(mut b)
+    let out = Moved { code, pairs: [] }
+    for l in std.text.from_utf8_lossy(b).lines() {
+        let p = l.split("\t")
+        if p.len() == 2 { out.pairs.push((p[0].clone(), p[1].clone())) }
+    }
+    out
+}
+
+/// The picture at `path` as a new JPEG or PNG no longer than `most` on a side, or nothing.
+pub struct Picture { pub w: u64, pub h: u64, pub bytes: Vec<u8> }
+
+pub fn encode(path: str, most: u64, png: bool, quality: u64) -> Picture needs { Host } {
+    let r = Host.encode(path, most.to_i32(), if png { 1 } else { 0 }, quality.to_i32())
+    let out = Picture { w: 0, h: 0, bytes: [] }
+    if r == 0 { return out }
+    let none: Vec<u8> = []
+    out.bytes = Vec.filled<u8>(Host.picture(mut none), 0)
+    let _ = Host.picture(mut out.bytes)
+    let u = r.to_i64() & 0xFFFFFFFF
+    out.w = (u >> 16).to_u64()
+    out.h = (u & 0xFFFF).to_u64()
+    out
+}
+
+pub fn wrong(code: i32) -> str {
+    let c = code.to_i64() & 0xFFFF
+    if c == 2 || c == 3 { return "It is no longer there" }
+    if c == 5 { return "Windows does not allow it" }
+    if c == 32 || c == 33 { return "Another program is using it" }
+    if c == 80 || c == 183 { return "That name is already taken" }
+    if c == 112 { return "The disk is full" }
+    if c == 123 { return "That name is not allowed" }
+    "Windows error $c"
+}

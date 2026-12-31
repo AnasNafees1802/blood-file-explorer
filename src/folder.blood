@@ -1,0 +1,197 @@
+/// One folder's contents: every name in a single block of bytes and a small fixed row each, so a
+/// folder of a million files is a handful of allocations.
+namespace bfe.folder
+
+pub const DIR: u32 = 1
+pub const HIDDEN: u32 = 2
+pub const LINK: u32 = 4
+pub const ONLINE: u32 = 8
+/// Found by the words inside it, not by its name.
+pub const INSIDE: u32 = 16
+/// Flags from this bit up number the group a duplicate belongs to.
+pub const GROUP: u32 = 256
+/// A folder size nobody has worked out yet.
+pub const UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy)
+pub struct Row {
+    pub at: u64
+    pub len: u32
+    pub flags: u32
+    pub size: u64
+    pub time: i64
+}
+
+pub fn Row.is_dir(r: Row) -> bool { (r.flags & DIR) != 0 }
+
+pub struct Folder {
+    /// The folder's path. Empty for lists gathered from several places, whose names are whole paths.
+    pub path: str
+    pub names: Vec<u8>
+    pub rows: Vec<Row>
+}
+
+pub fn empty(path: str) -> Folder { Folder { path: path.clone(), names: [], rows: [] } }
+
+pub fn Folder.bytes(f: Folder, i: u64) -> [u8] from { f } {
+    let r = f.rows[i]
+    f.names.view_of()[r.at..r.at + r.len.to_u64()]
+}
+
+pub fn Folder.name(f: Folder, i: u64) -> str { std.text.from_utf8_lossy(f.bytes(i)) }
+
+pub fn Folder.full(f: Folder, i: u64) -> str {
+    if f.path.is_empty() { f.name(i) } else { "${f.path}/${f.name(i)}" }
+}
+
+pub fn Folder.add(mut f: Folder, name: str, flags: u32, size: u64, time: i64) {
+    let at = f.names.len()
+    for b in std.bytes.of_str(name) { f.names.push(b) }
+    f.rows.push(Row { at, len: (f.names.len() - at).to_u32(), flags, size, time })
+}
+
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Compares as people read: ignoring case, and with numbers by value, so "file 9" is before "file 10".
+pub fn natural(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if digit(a[i]) && digit(b[j]) {
+            while i < a.len() && a[i] == '0' { i += 1 }
+            while j < b.len() && b[j] == '0' { j += 1 }
+            let x = i
+            let y = j
+            while i < a.len() && digit(a[i]) { i += 1 }
+            while j < b.len() && digit(b[j]) { j += 1 }
+            if i - x != j - y { return (i - x).cmp(j - y) }
+            for k in 0..i - x {
+                if a[x + k] != b[y + k] { return a[x + k].cmp(b[y + k]) }
+            }
+        } else {
+            let x = bfe.text.fold(a[i])
+            let y = bfe.text.fold(b[j])
+            if x != y { return x.cmp(y) }
+            i += 1
+            j += 1
+        }
+    }
+    let left = (a.len() - i).cmp(b.len() - j)
+    if left is .Equal { a.len().cmp(b.len()) } else { left }
+}
+
+test "names sort the way people read them" {
+    assert natural(b"file 9", b"file 10") is .Less
+    assert natural(b"File", b"file") is .Equal
+    assert natural(b"a", b"ab") is .Less
+    assert natural(b"img007", b"img7") is .Greater
+    assert natural(b"v1.10", b"v1.9") is .Greater
+}
+
+/// The first letters as one number that orders the same way, up to the first digit.
+fn quick(n: [u8]) -> u64 {
+    let k: u64 = 0
+    let ended = false
+    for i in 0..8 {
+        k = k << 8
+        if !ended && i < n.len() {
+            if digit(n[i]) {
+                ended = true
+                k = k | 0x30
+            } else {
+                k = k | bfe.text.fold(n[i]).to_u64()
+            }
+        }
+    }
+    k
+}
+
+@derive(Copy)
+struct Key { a: u64, i: u64 }
+
+@derive(Copy, Eq)
+pub enum By { Name, Size, Kind, Time, None }
+
+/// Picks the rows whose name holds `filter` (already lower case) and puts them in order, folders
+/// first. `sizes` gives a folder's worked-out size where known.
+pub fn arrange(f: Folder, by: By, down: bool, hidden: bool, filter: [u8], sizes: Vec<u64>) -> Vec<u64> {
+    let dirs: Vec<Key> = []
+    let files: Vec<Key> = []
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        if !hidden && (r.flags & HIDDEN) != 0 { continue }
+        if filter.len() > 0 && !holds(f.bytes(i), filter) { continue }
+        let a = match by {
+            .Name => quick(f.bytes(i)),
+            .Size => if r.is_dir() { if i < sizes.len() && sizes[i] != UNKNOWN { sizes[i] } else { 0 } } else { r.size },
+            .Time => (r.time / 1000).to_u64(),
+            _ => 0,
+        }
+        if r.is_dir() && !(by is .None) { dirs.push(Key { a, i }) } else { files.push(Key { a, i }) }
+    }
+    if !(by is .None) {
+        order(f, by, down, mut dirs)
+        order(f, by, down, mut files)
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(dirs.len() + files.len())
+    for k in dirs { out.push(k.i) }
+    for k in files { out.push(k.i) }
+    out
+}
+
+fn order(f: Folder, by: By, down: bool, mut v: Vec<Key>) {
+    if by is .Kind {
+        v.sort_by { x, y => {
+            let c = natural(tail(f.bytes(x.i)), tail(f.bytes(y.i)))
+            let d = if c is .Equal { natural(f.bytes(x.i), f.bytes(y.i)) } else { c }
+            if d is .Equal { x.i.cmp(y.i) } else { d }
+        } }
+    } else {
+        v.sort_by { x, y => {
+            let c = x.a.cmp(y.a)
+            let d = if c is .Equal { natural(f.bytes(x.i), f.bytes(y.i)) } else { c }
+            if d is .Equal { x.i.cmp(y.i) } else { d }
+        } }
+    }
+    if down { v.reverse() }
+}
+
+/// What follows the last dot, or nothing.
+fn tail(n: [u8]) -> [u8] from { n } {
+    let i = n.len()
+    while i > 0 && n[i - 1] != '.' { i -= 1 }
+    if i <= 1 { n[0..0] } else { n[i..n.len()] }
+}
+
+pub fn holds(name: [u8], low: [u8]) -> bool {
+    if low.len() > name.len() { return false }
+    for i in 0..name.len() - low.len() + 1 {
+        let k: u64 = 0
+        while k < low.len() && bfe.text.fold(name[i + k]) == low[k] { k += 1 }
+        if k == low.len() { return true }
+    }
+    false
+}
+
+fn sample() -> Folder {
+    let f = empty("D:/x")
+    f.add("b10.txt", 0, 5, 3000)
+    f.add("Zoo", DIR, 0, 1000)
+    f.add("b9.txt", 0, 9, 2000)
+    f.add("apple", DIR, 0, 9000)
+    f.add("secret", HIDDEN, 1, 1)
+    f
+}
+
+fn shown(f: Folder, v: Vec<u64>) -> str { std.text.join([f.name(i) for i in v], " ") }
+
+test "folders come first, hidden files stay out, and every order works" {
+    let f = sample()
+    assert shown(f, arrange(f, .Name, false, false, b"", [])) == "apple Zoo b9.txt b10.txt"
+    assert shown(f, arrange(f, .Name, true, true, b"", [])) == "Zoo apple secret b10.txt b9.txt"
+    assert shown(f, arrange(f, .Size, true, false, b"", [0, 7, 0, 3, 0])) == "Zoo apple b9.txt b10.txt"
+    assert shown(f, arrange(f, .Time, false, false, b"", [])) == "Zoo apple b9.txt b10.txt"
+    assert shown(f, arrange(f, .None, false, false, b"9.T", [])) == ""
+    assert shown(f, arrange(f, .None, false, false, b"9.t", [])) == "b9.txt"
+    assert f.full(0) == "D:/x/b10.txt"
+}

@@ -1,0 +1,775 @@
+/// Turns the state into a frame: drawing commands, and the areas the mouse can act on.
+namespace bfe.view
+
+pub const TITLE_H: i64 = 40
+pub const TOOLS_H: i64 = 46
+pub const SIDE_W: i64 = 196
+pub const LOOK_W: i64 = 292
+pub const FOOT_H: i64 = 28
+pub const HEAD_H: i64 = 30
+pub const ROW_H: i64 = 30
+pub const CELL_W: i64 = 132
+pub const CELL_H: i64 = 138
+
+struct Frame { p: bfe.draw.Pen, hits: Vec<bfe.app.Hit> }
+
+fn Frame.hit(mut f: Frame, area: bfe.draw.Box, act: bfe.app.Act) { f.hits.push(bfe.app.Hit { area, act }) }
+
+/// The areas of the window. Input uses the same numbers as drawing.
+pub struct Plan { pub side: bfe.draw.Box, pub main: bfe.draw.Box, pub look: bfe.draw.Box, pub foot: bfe.draw.Box }
+
+fn px(a: bfe.app.App, n: i64) -> i64 { n * a.dpi / 96 }
+
+pub fn plan(a: bfe.app.App) -> Plan {
+    let top = px(a, TITLE_H + TOOLS_H)
+    let foot = px(a, FOOT_H)
+    let h = a.h - top - foot
+    let side = px(a, SIDE_W)
+    let look = if a.preview && a.w > px(a, 900) { px(a, LOOK_W) } else { 0 }
+    Plan { side: bfe.draw.at(0, top, side, h), main: bfe.draw.at(side, top, a.w - side - look, h), look: bfe.draw.at(a.w - look, top, look, h), foot: bfe.draw.at(0, a.h - foot, a.w, foot) }
+}
+
+/// Where pane number `k` (0 left, 1 right) of the open tab is, headings included.
+pub fn pane_box(a: bfe.app.App, k: u64) -> bfe.draw.Box {
+    let m = plan(a).main
+    let two = a.tabs[a.tab].b != 0
+    if !two { return m }
+    let w = m.w / 2
+    if k == 0 { bfe.draw.at(m.x, m.y, w, m.h) } else { bfe.draw.at(m.x + w, m.y, m.w - w, m.h) }
+}
+
+/// Where the files of a pane are: its box without the headings.
+pub fn list_box(a: bfe.app.App, i: u64) -> bfe.draw.Box {
+    let b = pane_box(a, if a.tabs[a.tab].b == a.panes[i].id { 1 } else { 0 })
+    let head = px(a, HEAD_H)
+    bfe.draw.at(b.x, b.y + head, b.w, b.h - head)
+}
+
+pub fn across(a: bfe.app.App, i: u64) -> u64 { if a.panes[i].grid { std.num.max(1, (list_box(a, i).w - px(a, 20)) / px(a, CELL_W)).to_u64() } else { 1 } }
+pub fn step(a: bfe.app.App, i: u64) -> i64 { if a.panes[i].grid { px(a, CELL_H) } else { px(a, ROW_H) } }
+
+/// The height of everything in the pane, on show or not.
+pub fn tall(a: bfe.app.App, i: u64) -> i64 {
+    let n = across(a, i)
+    ((a.panes[i].order.len() + n - 1) / n).to_i64() * step(a, i) + px(a, 12)
+}
+
+pub fn lowest(a: bfe.app.App, i: u64) -> i64 { std.num.max(0, tall(a, i) - list_box(a, i).h) }
+
+pub fn build(mut a: bfe.app.App) -> std.bytes.Bytes needs { bfe.win.Host } {
+    let f = Frame { p: bfe.draw.pen(a.dpi), hits: [] }
+    f.p.fill(bfe.draw.at(0, 0, a.w, a.h), bfe.draw.BACK)
+    if a.tabs.len() > 0 {
+        panes(mut f, a)
+        look(mut f, a)
+        side(mut f, a)
+        tools(mut f, a)
+        foot(mut f, a)
+        titlebar(mut f, a)
+        over(mut f, a)
+    }
+    let Frame { p, hits } = f
+    a.hits = hits
+    let bfe.draw.Pen { out, dpi: _ } = p
+    out
+}
+
+fn hot(a: bfe.app.App, b: bfe.draw.Box) -> bool { b.has(a.mx, a.my) && !(a.held is .Bar(_)) }
+
+fn button(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, glyph: u32, on: bool, act: bfe.app.Act) {
+    if on {
+        if hot(a, b) { f.p.round(b, px(a, 6), bfe.draw.HOVER) }
+        f.hit(b, act)
+    }
+    f.p.icon(b, bfe.draw.ICON, if on { bfe.draw.SOFT } else { bfe.draw.EDGE }, glyph)
+}
+
+fn titlebar(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let h = px(a, TITLE_H)
+    f.p.fade(bfe.draw.at(0, 0, a.w, h), 0xFF330B12, 0xFF1C0A0E)
+    f.p.drop(px(a, 13), px(a, 9), px(a, 22), bfe.draw.BRIGHT)
+    let bw = px(a, 46)
+    let x = px(a, 46)
+    let room = a.w - x - bw * 3 - px(a, 90)
+    let w = std.num.min(px(a, 200), room / a.tabs.len().to_i64())
+    for i in 0..a.tabs.len() {
+        let b = bfe.draw.at(x, px(a, 6), w - px(a, 4), h - px(a, 6))
+        let on = i == a.tab
+        if on || hot(a, b) { f.p.round(b, px(a, 7), if on { bfe.draw.PANEL } else { 0xFF3D131B }) }
+        if on {
+            f.p.fill(bfe.draw.at(b.x, b.y + b.h - px(a, 8), b.w, px(a, 8)), bfe.draw.PANEL)
+            f.p.fill(bfe.draw.at(b.x + px(a, 8), b.y, b.w - px(a, 16), px(a, 2)), bfe.draw.BRIGHT)
+        }
+        let t = a.tabs[i].clone()
+        let p = a.find_pane(if t.right && t.b != 0 { t.b } else { t.a })
+        let n = if p == bfe.app.NONE { "" } else { bfe.app.title(a.panes[p].path) }
+        f.p.text(bfe.draw.at(b.x + px(a, 12), b.y, b.w - px(a, 38), b.h), bfe.draw.BODY, if on { bfe.draw.TEXT } else { bfe.draw.SOFT }, n)
+        f.hit(b, .Tab(i))
+        let c = bfe.draw.at(b.x + b.w - px(a, 27), b.y + px(a, 7), px(a, 20), px(a, 20))
+        if on || hot(a, b) {
+            if hot(a, c) { f.p.round(c, px(a, 4), bfe.draw.EDGE) }
+            f.p.icon(c, bfe.draw.ICON_SMALL, bfe.draw.SOFT, 0xE711)
+            f.hit(c, .TabClose(i))
+        }
+        x += w
+    }
+    button(mut f, a, bfe.draw.at(x + px(a, 2), px(a, 8), px(a, 28), px(a, 26)), 0xE710, true, .Do(.NewTab))
+    x += px(a, 34)
+    f.p.handle(bfe.draw.at(0, 0, px(a, 46), h))
+    f.p.handle(bfe.draw.at(x, 0, a.w - bw * 3 - x, h))
+    let end = a.w - bw * 3
+    for k in 0..3 {
+        let b = bfe.draw.at(end + bw * k.to_i64(), 0, bw, h)
+        if hot(a, b) { f.p.fill(b, if k == 2 { bfe.draw.BLOOD } else { 0xFF45161F }) }
+        f.p.icon(b, bfe.draw.ICON_SMALL, bfe.draw.TEXT, if k == 0 { 0xE921 } else if k == 2 { 0xE8BB } else if a.maximised { 0xE923 } else { 0xE922 })
+        f.hit(b, if k == 0 { .Minimise } else if k == 1 { .Maximise } else { .Close })
+        if k == 1 { f.p.maximise(b) }
+    }
+}
+
+/// The box being typed in, with its selection and caret.
+fn typed(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, hint: str) needs { bfe.win.Host } {
+    let e = a.edit.clone()
+    let t = bfe.draw.at(b.x + px(a, 10), b.y, b.w - px(a, 20), b.h)
+    let to_at = wide(a, e.text[0..e.at].clone())
+    let shift = std.num.max(0, to_at - t.w + px(a, 4))
+    f.p.clip(t)
+    if e.at != e.mark {
+        let from = wide(a, e.text[0..e.from()].clone())
+        f.p.fill(bfe.draw.at(t.x + from - shift, t.y + px(a, 5), wide(a, e.text[0..e.to()].clone()) - from, t.h - px(a, 10)), 0xFF8E1622)
+    }
+    if e.text.is_empty() { f.p.text(t, bfe.draw.BODY, bfe.draw.DIM, hint) }
+    f.p.plain(bfe.draw.at(t.x - shift, t.y, t.w + shift, t.h), bfe.draw.BODY, bfe.draw.TEXT, e.text)
+    f.p.fill(bfe.draw.at(t.x + to_at - shift, t.y + px(a, 7), px(a, 1) + 1, t.h - px(a, 14)), bfe.draw.BRIGHT)
+    f.p.unclip()
+}
+
+/// The width of text in the ordinary font: the one thing drawing has to ask Windows.
+fn wide(_a: bfe.app.App, s: str) -> i64 needs { bfe.win.Host } {
+    bfe.win.Host.measure(0, s).to_i64()
+}
+
+fn field(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, on: bool) {
+    f.p.round(b, px(a, 7), if on { 0xFF0E0608 } else { bfe.draw.RAISED })
+    f.p.border(b, px(a, 7), if on { bfe.draw.BLOOD } else { bfe.draw.LINE })
+}
+
+fn tools(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let y = px(a, TITLE_H)
+    let h = px(a, TOOLS_H)
+    f.p.fill(bfe.draw.at(0, y, a.w, h), bfe.draw.PANEL)
+    f.p.fill(bfe.draw.at(0, y + h - 1, a.w, 1), bfe.draw.LINE)
+    let i = a.active()
+    let s = px(a, 32)
+    let by = y + px(a, 7)
+    button(mut f, a, bfe.draw.at(px(a, 8), by, s, s), 0xE72B, a.panes[i].back.len() > 0, .Back)
+    button(mut f, a, bfe.draw.at(px(a, 42), by, s, s), 0xE72A, a.panes[i].next.len() > 0, .Forward)
+    button(mut f, a, bfe.draw.at(px(a, 76), by, s, s), 0xE74A, a.panes[i].path != "home:", .Up)
+    let right = a.w - px(a, 10)
+    button(mut f, a, bfe.draw.at(right - s, by, s, s), 0xE712, true, .Do(.Palette))
+    button(mut f, a, bfe.draw.at(right - s * 2, by, s, s), 0xE89A, true, .Do(.Split))
+    button(mut f, a, bfe.draw.at(right - s * 3, by, s, s), if a.panes[i].grid { 0xEA37 } else { 0xF0E2 }, true, .Do(.Grid))
+    let sw = std.num.min(px(a, 250), a.w / 4)
+    let sb = bfe.draw.at(right - s * 3 - px(a, 8) - sw, by, sw, s)
+    let on = a.typing is .Search
+    field(mut f, a, sb, on)
+    f.p.icon(bfe.draw.at(sb.x + px(a, 4), sb.y, px(a, 28), s), bfe.draw.ICON, bfe.draw.DIM, 0xE721)
+    let inner = bfe.draw.at(sb.x + px(a, 24), sb.y, sb.w - px(a, 24), s)
+    if on { typed(mut f, a, inner, "Search in this folder") } else {
+        f.p.text(bfe.draw.at(inner.x + px(a, 10), inner.y, inner.w - px(a, 14), s), bfe.draw.BODY, bfe.draw.DIM, "Search   Ctrl+F")
+        f.hit(sb, .Do(.Search))
+    }
+    crumbs(mut f, a, bfe.draw.at(px(a, 116), by, sb.x - px(a, 124), s), i)
+}
+
+fn crumbs(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, i: u64) needs { bfe.win.Host } {
+    let on = a.typing is .Path
+    field(mut f, a, b, on)
+    if on { return typed(mut f, a, b, "Type or paste a path") }
+    f.hit(b, .Do(.Path))
+    let path = a.panes[i].path.clone()
+    if bfe.work.virtual(path) {
+        let in_ = bfe.app.base(path)
+        f.p.text(bfe.draw.at(b.x + px(a, 12), b.y, b.w - px(a, 20), b.h), bfe.draw.BODY, bfe.draw.TEXT, if in_.is_empty() { bfe.app.title(path) } else { "${bfe.app.title(path)}   in $in_" })
+        return
+    }
+    let parts = path.split("/")
+    // Drop parts from the left until the rest fits, always keeping the last.
+    let from: u64 = 0
+    let need = px(a, 16)
+    for s in parts { need += wide(a, s) + px(a, 30) }
+    while need > b.w && from + 1 < parts.len() {
+        need -= wide(a, parts[from]) + px(a, 30)
+        from += 1
+    }
+    let x = b.x + px(a, 6)
+    let end: u64 = 0
+    for k in 0..parts.len() {
+        end += parts[k].len() + (if k > 0 { 1 } else { 0 })
+        if k < from { continue }
+        let w = std.num.min(wide(a, parts[k]) + px(a, 14), b.x + b.w - x - px(a, 4))
+        let c = bfe.draw.at(x, b.y + px(a, 3), w, b.h - px(a, 6))
+        if hot(a, c) || a.over == .Crumb(end) { f.p.round(c, px(a, 5), bfe.draw.HOVER) }
+        f.p.center(c, if k + 1 == parts.len() { bfe.draw.BOLD } else { bfe.draw.BODY }, if k + 1 == parts.len() { bfe.draw.TEXT } else { bfe.draw.SOFT }, parts[k])
+        f.hit(c, .Crumb(end))
+        x += w
+        if k + 1 < parts.len() {
+            f.p.icon(bfe.draw.at(x, b.y, px(a, 16), b.h), bfe.draw.ICON_SMALL, bfe.draw.EDGE, 0xE76C)
+            x += px(a, 16)
+        }
+    }
+}
+
+fn side(mut f: Frame, a: bfe.app.App) {
+    let b = plan(a).side
+    f.p.fill(b, bfe.draw.SIDE)
+    f.p.fill(bfe.draw.at(b.x + b.w - 1, b.y, 1, b.h), bfe.draw.LINE)
+    f.p.clip(b)
+    let y = b.y + px(a, 8)
+    let here = a.panes[a.active()].path.clone()
+    for i in 0..a.places.len() {
+        if i == 3 {
+            y += px(a, 6)
+            f.p.fill(bfe.draw.at(b.x + px(a, 14), y, b.w - px(a, 28), 1), bfe.draw.LINE)
+            y += px(a, 7)
+        }
+        let r = bfe.draw.at(b.x + px(a, 8), y, b.w - px(a, 16), px(a, 30))
+        let on = a.places[i].path == here
+        if on { f.p.round(r, px(a, 6), bfe.draw.PICKED) } else if hot(a, r) || a.over == .Go(i) { f.p.round(r, px(a, 6), bfe.draw.HOVER) }
+        if a.over == .Go(i) { f.p.border(r, px(a, 6), bfe.draw.BRIGHT) }
+        f.p.icon(bfe.draw.at(r.x + px(a, 4), r.y, px(a, 26), r.h), bfe.draw.ICON, if on { bfe.draw.TEXT } else { bfe.draw.BRIGHT }, a.places[i].icon)
+        f.p.text(bfe.draw.at(r.x + px(a, 36), r.y, r.w - px(a, 40), r.h), bfe.draw.BODY, if on { bfe.draw.TEXT } else { bfe.draw.SOFT }, a.places[i].name)
+        if a.places[i].path == "shelf:" && a.shelf.len() > 0 {
+            let c = bfe.draw.at(r.x + r.w - px(a, 32), r.y + px(a, 6), px(a, 26), px(a, 18))
+            f.p.round(c, px(a, 9), bfe.draw.BLOOD)
+            f.p.center(c, bfe.draw.SMALL, bfe.draw.TEXT, "${a.shelf.len()}")
+        }
+        f.hit(r, .Go(i))
+        y += px(a, 32)
+    }
+    y += px(a, 6)
+    f.p.fill(bfe.draw.at(b.x + px(a, 14), y, b.w - px(a, 28), 1), bfe.draw.LINE)
+    y += px(a, 7)
+    for i in 0..a.drives.len() {
+        let r = bfe.draw.at(b.x + px(a, 8), y, b.w - px(a, 16), px(a, 44))
+        let on = here.starts_with(a.drives[i].letter)
+        if hot(a, r) || a.over == .Drive(i) { f.p.round(r, px(a, 6), bfe.draw.HOVER) }
+        f.p.icon(bfe.draw.at(r.x + px(a, 4), r.y, px(a, 26), px(a, 28)), bfe.draw.ICON, if on { bfe.draw.TEXT } else { bfe.draw.BRIGHT }, 0xEDA2)
+        f.p.text(bfe.draw.at(r.x + px(a, 36), r.y + px(a, 3), r.w - px(a, 40), px(a, 22)), bfe.draw.BODY, if on { bfe.draw.TEXT } else { bfe.draw.SOFT }, "${a.drives[i].letter}  ${a.drives[i].label}")
+        gauge(mut f, a, bfe.draw.at(r.x + px(a, 36), r.y + px(a, 29), r.w - px(a, 48), px(a, 4)), a.drives[i])
+        f.hit(r, .Drive(i))
+        y += px(a, 46)
+    }
+    f.p.unclip()
+}
+
+fn gauge(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, d: bfe.app.Drive) {
+    if d.total == 0 { return }
+    let used = ((d.total - std.num.min(d.free, d.total)) / 1024).to_i64()
+    let all = std.num.max(1, (d.total / 1024).to_i64())
+    let r = std.num.max(1, b.h / 2)
+    f.p.round(b, r, bfe.draw.LINE)
+    f.p.round(bfe.draw.at(b.x, b.y, std.num.max(b.h, b.w * used / all), b.h), r, if used * 10 > all * 9 { bfe.draw.BRIGHT } else { bfe.draw.BLOOD })
+}
+
+pub fn glyph(k: bfe.format.Kind) -> u32 {
+    match k {
+        .Folder => 0xE8B7, .Image => 0xE8B9, .Video => 0xE714, .Audio => 0xE8D6, .Pdf => 0xEA90, .Word => 0xE8A5, .Sheet => 0xE80A, .Slides => 0xE8A1,
+        .Text => 0xE8A5, .Code => 0xE943, .Archive => 0xE7B8, .App => 0xECAA, .Other => 0xE7C3,
+    }
+}
+
+pub fn tint(k: bfe.format.Kind) -> u32 {
+    match k {
+        .Folder => 0xFFE5333F, .Image => 0xFFF0A07A, .Video => 0xFFD77BB0, .Audio => 0xFFB996E6, .Pdf => 0xFFFF7A6B, .Word => 0xFF8FB4E3, .Sheet => 0xFF86C79A, .Slides => 0xFFEDB06B,
+        .Text => 0xFFC9B0B5, .Code => 0xFFE3C07C, .Archive => 0xFFCC8E72, .App => 0xFF9FC6CE, .Other => 0xFF967B81,
+    }
+}
+
+fn panes(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let t = a.tabs[a.tab].clone()
+    for k in 0..2 {
+        let id = if k == 0 { t.a } else { t.b }
+        if id == 0 { continue }
+        let i = a.find_pane(id)
+        let b = pane_box(a, k)
+        f.hit(b, .Space(i))
+        if a.panes[i].path == "home:" { home(mut f, a, b) } else {
+            if a.panes[i].grid { grid(mut f, a, i) } else { rows(mut f, a, i) }
+            heading(mut f, a, b, i)
+            bar(mut f, a, i)
+        }
+        if t.b != 0 {
+            if k == 1 { f.p.fill(bfe.draw.at(b.x, b.y, 1, b.h), bfe.draw.LINE) }
+            if (k == 1) == t.right { f.p.fill(bfe.draw.at(b.x, b.y, b.w, px(a, 2)), bfe.draw.BLOOD) }
+        }
+    }
+}
+
+struct Cols { name: i64, time: i64, kind: i64, size: i64 }
+
+/// How wide each column is. Narrow panes lose the type first, then the date.
+fn cols(a: bfe.app.App, w: i64) -> Cols {
+    let time = if w > px(a, 420) { px(a, 150) } else { 0 }
+    let kind = if w > px(a, 600) { px(a, 120) } else { 0 }
+    let size = px(a, 84)
+    Cols { name: w - time - kind - size - px(a, 24), time, kind, size }
+}
+
+fn heading(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, i: u64) needs { bfe.win.Host } {
+    let h = px(a, HEAD_H)
+    f.p.fill(bfe.draw.at(b.x, b.y, b.w, h), bfe.draw.BACK)
+    f.p.fill(bfe.draw.at(b.x, b.y + h - 1, b.w, 1), bfe.draw.LINE)
+    let x = b.x + px(a, 12)
+    if !a.panes[i].filter.is_empty() || (a.typing is .Filter && a.active() == i) {
+        let e = bfe.draw.at(x - px(a, 4), b.y + px(a, 3), std.num.min(px(a, 260), b.w / 2), h - px(a, 6))
+        field(mut f, a, e, true)
+        if a.typing is .Filter && a.active() == i { typed(mut f, a, e, "Filter") } else { f.p.text(bfe.draw.at(e.x + px(a, 10), e.y, e.w - px(a, 20), e.h), bfe.draw.BODY, bfe.draw.TEXT, a.panes[i].filter) }
+        f.p.text(bfe.draw.at(e.x + e.w + px(a, 10), b.y, px(a, 200), h), bfe.draw.SMALL, bfe.draw.DIM, "${bfe.format.grouped(a.panes[i].order.len())} shown   Esc to clear")
+        return
+    }
+    let c = cols(a, b.w)
+    for k in 0..4 {
+        let (w, by, n): (i64, bfe.folder.By, str) = if k == 0 { (c.name, .Name, "Name") } else if k == 1 { (c.time, .Time, "Changed") } else if k == 2 { (c.kind, .Kind, "Type") } else { (c.size, .Size, "Size") }
+        if w <= 0 { continue }
+        let r = bfe.draw.at(x, b.y, w, h)
+        if hot(a, r) { f.p.fill(bfe.draw.at(r.x - px(a, 6), r.y, r.w, r.h - 1), bfe.draw.PANEL) }
+        let on = a.panes[i].by == by
+        let label = if on { "$n ${if a.panes[i].down { "↓" } else { "↑" }}" } else { n }
+        let color = if on { bfe.draw.BRIGHT } else { bfe.draw.DIM }
+        if k == 3 { f.p.right(bfe.draw.at(r.x, r.y, r.w - px(a, 8), r.h), bfe.draw.SMALL, color, label) } else { f.p.text(r, bfe.draw.SMALL, color, label) }
+        f.hit(r, .Sort(i, by))
+        x += w
+    }
+}
+
+fn empty_note(p: bfe.app.Pane) -> str {
+    if p.busy { return if p.path.starts_with("same:") { "Comparing files..." } else if bfe.work.virtual(p.path) { "Looking..." } else { "" } }
+    if !p.ok { return "This folder cannot be opened" }
+    if !p.filter.is_empty() { return "No names match" }
+    if p.path.starts_with("find:") { return "Nothing found" }
+    if p.path.starts_with("same:") { return "No duplicates. Every file here is different." }
+    if p.path == "shelf:" { return "The shelf is empty. Press Ctrl+B on files to collect them from anywhere." }
+    "This folder is empty"
+}
+
+fn rows(mut f: Frame, a: bfe.app.App, i: u64) needs { bfe.win.Host } {
+    let b = list_box(a, i)
+    let n = a.panes[i].order.len()
+    f.p.clip(b)
+    if n == 0 { f.p.center(bfe.draw.at(b.x, b.y, b.w, std.num.min(b.h, px(a, 200))), bfe.draw.BODY, bfe.draw.DIM, empty_note(a.panes[i])) }
+    let h = px(a, ROW_H)
+    let c = cols(a, b.w)
+    let first = a.panes[i].top / h
+    let y = b.y + px(a, 4) - a.panes[i].top % h
+    let at = first.to_u64()
+    let group: u32 = 0
+    while at < n && y < b.y + b.h {
+        let r = a.panes[i].order[at]
+        let g = a.panes[i].folder.rows[r].flags / bfe.folder.GROUP
+        if g != group && at > first.to_u64() { f.p.fill(bfe.draw.at(b.x + px(a, 10), y, b.w - px(a, 24), 1), bfe.draw.EDGE) }
+        group = g
+        row(mut f, a, i, at, bfe.draw.at(b.x + px(a, 6), y, b.w - px(a, 18), h), c)
+        y += h
+        at += 1
+    }
+    f.p.unclip()
+}
+
+/// The background of a file: selected, under the mouse, or about to receive a drop.
+fn plate(mut f: Frame, a: bfe.app.App, i: u64, at: u64, b: bfe.draw.Box) {
+    let r = a.panes[i].order[at]
+    let on = a.panes[i].picked[r]
+    let box = bfe.draw.at(b.x, b.y + 1, b.w, b.h - 2)
+    if on { f.p.round(box, px(a, 5), if a.active() == i { bfe.draw.PICKED } else { bfe.draw.PICKED_DIM }) } else if hot(a, b) && a.band == bfe.app.NONE { f.p.round(box, px(a, 5), bfe.draw.PANEL) }
+    if a.over == .Row(i, at) && a.panes[i].folder.rows[r].is_dir() { f.p.border(box, px(a, 5), bfe.draw.BRIGHT) } else if a.panes[i].cursor == at && a.active() == i { f.p.border(box, px(a, 5), if on { bfe.draw.BLOOD } else { bfe.draw.EDGE }) }
+}
+
+fn row(mut f: Frame, a: bfe.app.App, i: u64, at: u64, b: bfe.draw.Box, c: Cols) needs { bfe.win.Host } {
+    let r = a.panes[i].order[at]
+    let e = a.panes[i].folder.rows[r]
+    let full = a.panes[i].folder.name(r)
+    let name = bfe.format.leaf(full)
+    let k = bfe.format.kind(name, e.is_dir())
+    plate(mut f, a, i, at, b)
+    f.hit(b, .Row(i, at))
+    let faint = (e.flags & bfe.folder.HIDDEN) != 0
+    let x = b.x + px(a, 6)
+    f.p.icon(bfe.draw.at(x, b.y, px(a, 24), b.h), bfe.draw.ICON, if faint { bfe.draw.DIM } else { tint(k) }, glyph(k))
+    let nb = bfe.draw.at(x + px(a, 32), b.y, c.name - px(a, 44), b.h)
+    if a.typing is .Name && a.active() == i && a.panes[i].cursor == at {
+        let e2 = bfe.draw.at(nb.x - px(a, 10), b.y + px(a, 2), nb.w, b.h - px(a, 4))
+        field(mut f, a, e2, true)
+        typed(mut f, a, e2, "")
+    } else {
+        f.p.text(nb, bfe.draw.BODY, if faint { bfe.draw.DIM } else { bfe.draw.TEXT }, name)
+        let up = if full.len() > name.len() { bfe.format.parent(full) } else { "" }
+        let inside = (e.flags & bfe.folder.INSIDE) != 0
+        let used = if up.is_empty() && !inside { 0 } else { wide(a, name) + px(a, 12) }
+        if used > 0 && used + px(a, 30) < nb.w {
+            let where_ = if inside { "words found inside   $up" } else { up }
+            f.p.text(bfe.draw.at(nb.x + used, b.y, nb.w - used, b.h), bfe.draw.SMALL, bfe.draw.DIM, where_)
+        }
+    }
+    let z = b.x + px(a, 6) + c.name
+    if c.time > 0 { f.p.text(bfe.draw.at(z, b.y, c.time - px(a, 8), b.h), bfe.draw.SMALL, bfe.draw.SOFT, bfe.format.when(e.time, a.now, a.zone)) }
+    if c.kind > 0 { f.p.text(bfe.draw.at(z + c.time, b.y, c.kind - px(a, 8), b.h), bfe.draw.SMALL, bfe.draw.DIM, bfe.format.described(name, e.is_dir())) }
+    let s = if e.is_dir() { a.panes[i].sizes[r] } else { e.size }
+    f.p.right(bfe.draw.at(z + c.time + c.kind, b.y, c.size - px(a, 8), b.h), bfe.draw.SMALL, bfe.draw.SOFT, if s == bfe.folder.UNKNOWN { "" } else { bfe.format.size(s) })
+}
+
+pub fn thumb_key(a: bfe.app.App, i: u64, r: u64) -> str { "${a.panes[i].folder.rows[r].time}|${a.panes[i].folder.full(r)}" }
+
+fn grid(mut f: Frame, a: bfe.app.App, i: u64) needs { bfe.win.Host } {
+    let b = list_box(a, i)
+    f.p.clip(b)
+    if a.panes[i].order.len() == 0 { f.p.center(bfe.draw.at(b.x, b.y, b.w, px(a, 200)), bfe.draw.BODY, bfe.draw.DIM, empty_note(a.panes[i])) }
+    let n = across(a, i)
+    let w = px(a, CELL_W)
+    let h = px(a, CELL_H)
+    let line = (a.panes[i].top / h).to_u64()
+    let y = b.y + px(a, 6) - a.panes[i].top % h
+    while line * n < a.panes[i].order.len() && y < b.y + b.h {
+        for k in 0..n {
+            let at = line * n + k
+            if at < a.panes[i].order.len() { cell(mut f, a, i, at, bfe.draw.at(b.x + px(a, 8) + k.to_i64() * w, y, w - px(a, 6), h - px(a, 6))) }
+        }
+        y += h
+        line += 1
+    }
+    f.p.unclip()
+}
+
+fn cell(mut f: Frame, a: bfe.app.App, i: u64, at: u64, b: bfe.draw.Box) needs { bfe.win.Host } {
+    let r = a.panes[i].order[at]
+    let name = bfe.format.leaf(a.panes[i].folder.name(r))
+    let k = bfe.format.kind(name, a.panes[i].folder.rows[r].is_dir())
+    plate(mut f, a, i, at, b)
+    f.hit(b, .Row(i, at))
+    let art = bfe.draw.at(b.x + px(a, 10), b.y + px(a, 8), b.w - px(a, 20), b.h - px(a, 42))
+    let id = a.thumbs.lookup(thumb_key(a, i, r)) ?? 0
+    let (tw, th): (u64, u64) = if id > 0 { a.thumb_sizes[id] } else { (0, 0) }
+    if tw > 0 && th > 0 { picture(mut f, id, tw, th, art) } else { f.p.icon(art, bfe.draw.ICON_HUGE, tint(k), glyph(k)) }
+    let nb = bfe.draw.at(b.x + px(a, 6), b.y + b.h - px(a, 30), b.w - px(a, 12), px(a, 24))
+    if a.typing is .Name && a.active() == i && a.panes[i].cursor == at {
+        field(mut f, a, nb, true)
+        typed(mut f, a, nb, "")
+    } else {
+        f.p.center(nb, bfe.draw.BODY, bfe.draw.TEXT, name)
+    }
+}
+
+/// A picture as large as fits in `b`, keeping its shape.
+fn picture(mut f: Frame, id: u64, w: u64, h: u64, b: bfe.draw.Box) {
+    let iw = std.num.max(1, w.to_i64())
+    let ih = std.num.max(1, h.to_i64())
+    let (dw, dh): (i64, i64) = if iw <= b.w && ih <= b.h { (iw, ih) } else if iw * b.h > ih * b.w { (b.w, std.num.max(1, ih * b.w / iw)) } else { (std.num.max(1, iw * b.h / ih), b.h) }
+    f.p.image(id, bfe.draw.at(b.x + (b.w - dw) / 2, b.y + (b.h - dh) / 2, dw, dh))
+}
+
+/// The scroll bar's moving part.
+pub fn thumb(a: bfe.app.App, i: u64) -> bfe.draw.Box {
+    let b = list_box(a, i)
+    let all = tall(a, i)
+    if all <= b.h { return bfe.draw.at(0, 0, 0, 0) }
+    let h = std.num.max(px(a, 36), b.h * b.h / all)
+    bfe.draw.at(b.x + b.w - px(a, 11), b.y + (b.h - h) * a.panes[i].top / std.num.max(1, all - b.h), px(a, 8), h)
+}
+
+fn bar(mut f: Frame, a: bfe.app.App, i: u64) {
+    let t = thumb(a, i)
+    if t.h == 0 { return }
+    let b = list_box(a, i)
+    let on = t.has(a.mx, a.my) || a.held == .Bar(i)
+    f.p.round(bfe.draw.at(t.x + px(a, 2), t.y, px(a, 5), t.h), px(a, 2), if on { bfe.draw.BRIGHT } else { bfe.draw.EDGE })
+    f.hit(bfe.draw.at(t.x, b.y, px(a, 11), b.h), .Bar(i))
+}
+
+fn home(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box) {
+    f.p.clip(b)
+    let x = b.x + px(a, 32)
+    let y = b.y + px(a, 26)
+    f.p.text(bfe.draw.at(x, y, b.w - px(a, 60), px(a, 34)), bfe.draw.TITLE, bfe.draw.TEXT, "Your files")
+    f.p.text(bfe.draw.at(x, y + px(a, 36), b.w - px(a, 60), px(a, 22)), bfe.draw.BODY, bfe.draw.DIM, "Press Ctrl+K anywhere to see everything this app can do.")
+    y += px(a, 78)
+    let w = px(a, 176)
+    let h = px(a, 60)
+    let n = std.num.max(1, (b.w - px(a, 52)) / (w + px(a, 12)))
+    let k: i64 = 0
+    for i in 0..a.places.len() {
+        if a.places[i].path == "home:" { continue }
+        let c = bfe.draw.at(x + (k % n) * (w + px(a, 12)), y + (k / n) * (h + px(a, 12)), w, h)
+        f.p.round(c, px(a, 9), if hot(a, c) { bfe.draw.HOVER } else { bfe.draw.PANEL })
+        f.p.border(c, px(a, 9), if hot(a, c) { bfe.draw.BLOOD } else { bfe.draw.LINE })
+        f.p.icon(bfe.draw.at(c.x + px(a, 8), c.y, px(a, 38), h), bfe.draw.ICON_BIG, bfe.draw.BRIGHT, a.places[i].icon)
+        f.p.text(bfe.draw.at(c.x + px(a, 54), c.y, w - px(a, 60), h), bfe.draw.BOLD, bfe.draw.TEXT, a.places[i].name)
+        f.hit(c, .Go(i))
+        k += 1
+    }
+    y += (k + n - 1) / n * (h + px(a, 12)) + px(a, 18)
+    f.p.text(bfe.draw.at(x, y, b.w - px(a, 60), px(a, 24)), bfe.draw.HEAD, bfe.draw.TEXT, "Drives")
+    y += px(a, 36)
+    let dw = px(a, 270)
+    let dn = std.num.max(1, (b.w - px(a, 52)) / (dw + px(a, 12)))
+    for i in 0..a.drives.len() {
+        let j = i.to_i64()
+        let c = bfe.draw.at(x + (j % dn) * (dw + px(a, 12)), y + (j / dn) * px(a, 88), dw, px(a, 76))
+        f.p.round(c, px(a, 9), if hot(a, c) { bfe.draw.HOVER } else { bfe.draw.PANEL })
+        f.p.border(c, px(a, 9), if hot(a, c) { bfe.draw.BLOOD } else { bfe.draw.LINE })
+        f.p.text(bfe.draw.at(c.x + px(a, 16), c.y + px(a, 8), dw - px(a, 32), px(a, 24)), bfe.draw.BOLD, bfe.draw.TEXT, "${a.drives[i].letter}  ${a.drives[i].label}")
+        gauge(mut f, a, bfe.draw.at(c.x + px(a, 16), c.y + px(a, 36), dw - px(a, 32), px(a, 6)), a.drives[i])
+        f.p.text(bfe.draw.at(c.x + px(a, 16), c.y + px(a, 46), dw - px(a, 32), px(a, 22)), bfe.draw.SMALL, bfe.draw.DIM, "${bfe.format.size(a.drives[i].free)} free of ${bfe.format.size(a.drives[i].total)}")
+        f.hit(c, .Drive(i))
+    }
+    f.p.unclip()
+}
+
+/// The commands worth a button for what is selected, most useful first.
+pub fn suggestions(p: bfe.app.Pick) -> Vec<bfe.app.Entry> {
+    let want: Vec<bfe.app.Cmd> = if p.n == 0 { [.Paste, .NewFolder, .ShelfCopy, .Tidy, .Duplicates, .Terminal] } else if p.pictures { [.Fit, .Pictures, .Jpeg, .Png, .RenameMany, .Shelve, .Delete] } else if p.pdfs { [.Join, .Shelve, .RenameMany, .Lockers, .CopyPath, .Delete] } else if p.zips { [.Unzip, .Shelve, .Checksum, .Lockers, .Delete] } else { [.Rename, .RenameMany, .Shelve, .Zip, .Lockers, .CopyPath, .Checksum, .Delete] }
+    let all = bfe.app.commands()
+    let out: Vec<bfe.app.Entry> = []
+    for c in want {
+        if !p.can(c) { continue }
+        for e in all {
+            if e.cmd == c { out.push(e.clone()) }
+        }
+    }
+    out
+}
+
+fn look(mut f: Frame, a: bfe.app.App) {
+    let b = plan(a).look
+    if b.w == 0 { return }
+    f.p.fill(b, bfe.draw.SIDE)
+    f.p.fill(bfe.draw.at(b.x, b.y, 1, b.h), bfe.draw.LINE)
+    let p = a.pick()
+    let i = a.active()
+    let list = suggestions(p)
+    let bh = px(a, 32)
+    let foot = list.len().to_i64() * bh + px(a, 16)
+    let x = b.x + px(a, 16)
+    let w = b.w - px(a, 32)
+    let y = b.y + px(a, 14)
+    f.p.clip(b)
+    if p.n == 1 { one(mut f, a, bfe.draw.at(x, y, w, b.h - foot - px(a, 14)), i) } else {
+        let t = if p.n == 0 { bfe.app.title(a.panes[i].path) } else { "${bfe.format.grouped(p.n)} selected" }
+        f.p.text(bfe.draw.at(x, y, w, px(a, 26)), bfe.draw.HEAD, bfe.draw.TEXT, t)
+        f.p.text(bfe.draw.at(x, y + px(a, 28), w, px(a, 20)), bfe.draw.SMALL, bfe.draw.DIM, if p.n == 0 { if a.panes[i].path == "home:" { "" } else { bfe.format.count(a.panes[i].order.len(), "item") } } else { bfe.format.size(weight(a.panes[i])) })
+    }
+    let z = b.y + b.h - foot
+    f.p.fill(bfe.draw.at(b.x + 1, z, b.w - 1, foot), bfe.draw.SIDE)
+    f.p.fill(bfe.draw.at(x, z, w, 1), bfe.draw.LINE)
+    z += px(a, 8)
+    for e in list {
+        let r = bfe.draw.at(b.x + px(a, 8), z, b.w - px(a, 16), bh)
+        if hot(a, r) { f.p.round(r, px(a, 6), bfe.draw.HOVER) }
+        f.p.icon(bfe.draw.at(r.x + px(a, 4), r.y, px(a, 26), bh), bfe.draw.ICON, bfe.draw.BRIGHT, e.icon)
+        f.p.text(bfe.draw.at(r.x + px(a, 36), r.y, r.w - px(a, 40), bh), bfe.draw.BODY, bfe.draw.SOFT, e.name)
+        f.hit(r, .Do(e.cmd))
+        z += bh
+    }
+    f.p.unclip()
+}
+
+/// The total size of what is selected, as far as it is known.
+pub fn weight(p: bfe.app.Pane) -> u64 {
+    let n: u64 = 0
+    for r in p.chosen() {
+        let s = if p.folder.rows[r].is_dir() { p.sizes[r] } else { p.folder.rows[r].size }
+        if s != bfe.folder.UNKNOWN { n += s }
+    }
+    n
+}
+
+/// The preview of a single file: its picture or first lines, then its facts.
+fn one(mut f: Frame, a: bfe.app.App, b: bfe.draw.Box, i: u64) {
+    let v = a.panes[i].chosen()
+    if v.len() == 0 { return }
+    let r = v[0]
+    let e = a.panes[i].folder.rows[r]
+    let name = bfe.format.leaf(a.panes[i].folder.name(r))
+    let k = bfe.format.kind(name, e.is_dir())
+    let art = bfe.draw.at(b.x, b.y, b.w, std.num.min(b.h - px(a, 92), px(a, 420)))
+    let mine = a.shown.path == a.panes[i].folder.full(r)
+    let y = b.y
+    if art.h > px(a, 60) {
+        if mine && !a.shown.text.is_empty() {
+            f.p.round(art, px(a, 8), 0xFF0E0608)
+            let t = art.inset(px(a, 10))
+            f.p.clip(t)
+            let ly = t.y
+            for l in a.shown.text.lines() {
+                if ly > t.y + t.h { break }
+                f.p.plain(bfe.draw.at(t.x, ly, t.w, px(a, 17)), bfe.draw.MONO, bfe.draw.SOFT, l.replace("\t", "    "))
+                ly += px(a, 17)
+            }
+            f.p.clip(plan(a).look)
+            y = art.y + art.h
+        } else {
+            let box = bfe.draw.at(art.x, art.y, art.w, std.num.min(art.h, px(a, 230)))
+            if mine && a.shown.w > 0 { picture(mut f, 1, a.shown.w, a.shown.h, box) } else { f.p.icon(bfe.draw.at(box.x, box.y, box.w, std.num.min(box.h, px(a, 120))), bfe.draw.ICON_HUGE, tint(k), glyph(k)) }
+            y = box.y + (if mine && a.shown.w > 0 { box.h } else { std.num.min(box.h, px(a, 120)) })
+        }
+    }
+    y += px(a, 10)
+    f.p.text(bfe.draw.at(b.x, y, b.w, px(a, 24)), bfe.draw.BOLD, bfe.draw.TEXT, name)
+    let s = if e.is_dir() { a.panes[i].sizes[r] } else { e.size }
+    let size = if s == bfe.folder.UNKNOWN { "" } else { ", ${bfe.format.size(s)}" }
+    f.p.text(bfe.draw.at(b.x, y + px(a, 24), b.w, px(a, 20)), bfe.draw.SMALL, bfe.draw.SOFT, "${bfe.format.described(name, e.is_dir())}$size")
+    f.p.text(bfe.draw.at(b.x, y + px(a, 43), b.w, px(a, 20)), bfe.draw.SMALL, bfe.draw.DIM, bfe.format.when(e.time, a.now, a.zone))
+    if mine { f.p.text(bfe.draw.at(b.x, y + px(a, 62), b.w, px(a, 20)), bfe.draw.SMALL, bfe.draw.DIM, a.shown.note) }
+}
+
+fn foot(mut f: Frame, a: bfe.app.App) {
+    let b = plan(a).foot
+    f.p.fill(b, bfe.draw.PANEL)
+    f.p.fill(bfe.draw.at(b.x, b.y, b.w, 1), bfe.draw.LINE)
+    let i = a.active()
+    let p = a.pick()
+    let t = if a.panes[i].path == "home:" { "" } else { bfe.format.count(a.panes[i].order.len(), "item") }
+    if p.n > 0 { t.push("     ${bfe.format.grouped(p.n)} selected, ${bfe.format.size(weight(a.panes[i]))}") }
+    if a.panes[i].busy { t.push("     Looking...") }
+    f.p.text(bfe.draw.at(b.x + px(a, 14), b.y, b.w / 2, b.h), bfe.draw.SMALL, bfe.draw.SOFT, t)
+    if a.jobs > 0 {
+        f.p.drop(b.x + b.w - px(a, 28), b.y + px(a, 7), px(a, 14), bfe.draw.BRIGHT)
+        f.p.right(bfe.draw.at(b.x + b.w / 2, b.y, b.w / 2 - px(a, 36), b.h), bfe.draw.SMALL, bfe.draw.SOFT, if a.progress > 0 { "Copying  ${a.progress / 10}%" } else { "Working on ${bfe.format.count(a.jobs, "task")}" })
+        if a.progress > 0 {
+            let g = bfe.draw.at(b.x + b.w - px(a, 330), b.y + px(a, 11), px(a, 150), px(a, 6))
+            f.p.round(g, px(a, 3), bfe.draw.LINE)
+            f.p.round(bfe.draw.at(g.x, g.y, std.num.max(g.h, g.w * a.progress.to_i64() / 1000), g.h), px(a, 3), bfe.draw.BRIGHT)
+            let s = bfe.draw.at(g.x - px(a, 60), b.y + px(a, 3), px(a, 50), b.h - px(a, 5))
+            f.p.round(s, px(a, 4), if hot(a, s) { bfe.draw.BLOOD } else { bfe.draw.RAISED })
+            f.p.center(s, bfe.draw.SMALL, bfe.draw.TEXT, "Stop")
+            f.hit(s, .Do(.Stop))
+        }
+    }
+}
+
+fn over(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    if !a.toast.is_empty() { toast(mut f, a) }
+    if a.typing is .Palette || !(a.question is .None) {
+        let all = bfe.draw.at(0, 0, a.w, a.h)
+        f.p.fill(all, 0x99000000)
+        f.hit(all, .Behind)
+    }
+    if a.typing is .Palette { palette(mut f, a) }
+    if !(a.question is .None) { ask(mut f, a) }
+}
+
+fn toast(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let undo = a.toast_undo && a.undo.len() > 0
+    let w = std.num.min(wide(a, a.toast) + px(a, if undo { 124 } else { 52 }), a.w - px(a, 40))
+    let b = bfe.draw.at((a.w - w) / 2, a.h - px(a, 86), w, px(a, 42))
+    f.p.shadow(b, px(a, 9), px(a, 16))
+    f.p.round(b, px(a, 9), bfe.draw.RAISED)
+    f.p.border(b, px(a, 9), if a.toast_bad { bfe.draw.BRIGHT } else { bfe.draw.EDGE })
+    f.hit(b, .Inside)
+    f.p.drop(b.x + px(a, 13), b.y + px(a, 12), px(a, 18), if a.toast_bad { bfe.draw.WARN } else { bfe.draw.BRIGHT })
+    f.p.text(bfe.draw.at(b.x + px(a, 38), b.y, w - px(a, if undo { 116 } else { 48 }), b.h), bfe.draw.BODY, bfe.draw.TEXT, a.toast)
+    if undo {
+        let u = bfe.draw.at(b.x + w - px(a, 72), b.y + px(a, 7), px(a, 62), px(a, 28))
+        f.p.round(u, px(a, 6), if hot(a, u) { bfe.draw.BRIGHT } else { bfe.draw.BLOOD })
+        f.p.center(u, bfe.draw.BOLD, bfe.draw.TEXT, "Undo")
+        f.hit(u, .Do(.Undo))
+    }
+}
+
+fn card(mut f: Frame, a: bfe.app.App, w: i64, h: i64) -> bfe.draw.Box {
+    let cw = std.num.min(px(a, w), a.w - px(a, 40))
+    let b = bfe.draw.at((a.w - cw) / 2, std.num.max(px(a, 50), (a.h - px(a, h)) / 3), cw, std.num.min(px(a, h), a.h - px(a, 70)))
+    f.p.shadow(b, px(a, 12), px(a, 28))
+    f.p.round(b, px(a, 12), bfe.draw.PANEL)
+    f.p.border(b, px(a, 12), bfe.draw.EDGE)
+    f.hit(b, .Inside)
+    b
+}
+
+pub const OFFERS: u64 = 11
+
+fn palette(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let b = card(mut f, a, 580, 440)
+    let e = bfe.draw.at(b.x + px(a, 12), b.y + px(a, 12), b.w - px(a, 24), px(a, 38))
+    field(mut f, a, e, true)
+    typed(mut f, a, e, "What do you want to do?")
+    let list = a.offers()
+    let from = if a.choice >= OFFERS { a.choice + 1 - OFFERS } else { 0 }
+    let y = e.y + e.h + px(a, 8)
+    if list.len() == 0 { f.p.center(bfe.draw.at(b.x, y, b.w, px(a, 80)), bfe.draw.BODY, bfe.draw.DIM, "No command matches") }
+    for k in from..std.num.min(list.len(), from + OFFERS) {
+        let r = bfe.draw.at(b.x + px(a, 10), y, b.w - px(a, 20), px(a, 33))
+        if r.y + r.h > b.y + b.h - px(a, 4) { break }
+        if k == a.choice { f.p.round(r, px(a, 6), bfe.draw.PICKED) } else if hot(a, r) { f.p.round(r, px(a, 6), bfe.draw.HOVER) }
+        f.p.icon(bfe.draw.at(r.x + px(a, 6), r.y, px(a, 26), r.h), bfe.draw.ICON, bfe.draw.BRIGHT, list[k].icon)
+        f.p.text(bfe.draw.at(r.x + px(a, 40), r.y, r.w - px(a, 180), r.h), bfe.draw.BODY, bfe.draw.TEXT, list[k].name)
+        f.p.right(bfe.draw.at(r.x + r.w - px(a, 140), r.y, px(a, 130), r.h), bfe.draw.SMALL, bfe.draw.DIM, list[k].keys)
+        f.hit(r, .Choose(k))
+        y += px(a, 34)
+    }
+}
+
+struct Words { title: str, hint: str, yes: str }
+
+fn words(a: bfe.app.App) -> Words {
+    match a.question {
+        .Fit => Words { title: "Fit under a file size", hint: "For example 50 KB or 2 MB", yes: "Save copies" },
+        .RenameMany => Words { title: "Rename ${bfe.format.count(a.asked.len(), "file")}", hint: "Trip ##    or    old words > new words    (* is the old name)", yes: "Rename" },
+        .Tidy => Words { title: "Tidy up this folder", hint: "", yes: "Tidy up" },
+        .About => Words { title: "Blood File Explorer", hint: "", yes: "Done" },
+        .Locked => Words { title: "Who is using this", hint: "", yes: "Done" },
+        .Delete => Words { title: "Delete", hint: "", yes: "Recycle" },
+        .None => Words { title: "", hint: "", yes: "" },
+    }
+}
+
+fn ask(mut f: Frame, a: bfe.app.App) needs { bfe.win.Host } {
+    let types = a.question is .Fit | .RenameMany
+    let lines = std.num.min(a.asked.len(), 8)
+    let extra = if a.question is .Fit { 0 } else { lines.to_i64() * 24 + 8 }
+    let b = card(mut f, a, 560, 150 + extra + (if types { 46 } else { 0 }))
+    let w = words(a)
+    let x = b.x + px(a, 22)
+    let in_ = b.w - px(a, 44)
+    f.p.text(bfe.draw.at(x, b.y + px(a, 16), in_, px(a, 28)), bfe.draw.HEAD, bfe.draw.TEXT, w.title)
+    let y = b.y + px(a, 52)
+    if types {
+        let e = bfe.draw.at(x, y, in_, px(a, 36))
+        field(mut f, a, e, true)
+        typed(mut f, a, e, w.hint)
+        y += px(a, 46)
+    }
+    if extra > 0 {
+        let new: Vec<str> = if a.question is .RenameMany { bfe.rename.plan(a.asked, a.edit.text) } else { [] }
+        for k in 0..lines {
+            let r = bfe.draw.at(x, y, in_, px(a, 24))
+            if a.question is .RenameMany {
+                f.p.text(bfe.draw.at(x, y, in_ / 2 - px(a, 24), r.h), bfe.draw.BODY, bfe.draw.DIM, a.asked[k])
+                f.p.icon(bfe.draw.at(x + in_ / 2 - px(a, 22), y, px(a, 20), r.h), bfe.draw.ICON_SMALL, bfe.draw.BRIGHT, 0xE72A)
+                f.p.text(bfe.draw.at(x + in_ / 2 + px(a, 6), y, in_ / 2 - px(a, 6), r.h), bfe.draw.BODY, bfe.draw.TEXT, new[k])
+            } else {
+                let p = a.asked[k].split("\t")
+                f.p.text(r, bfe.draw.BODY, bfe.draw.SOFT, p[p.len() - 1])
+                if a.question is .Locked | .About && p.len() == 2 {
+                    let c = bfe.draw.at(x + in_ - px(a, 110), y + 1, px(a, 110), px(a, 22))
+                    f.p.round(c, px(a, 5), if hot(a, c) { bfe.draw.BLOOD } else { bfe.draw.RAISED })
+                    f.p.center(c, bfe.draw.SMALL, bfe.draw.TEXT, if a.question is .About { "Open" } else { "Ask it to close" })
+                    f.hit(c, if a.question is .About { .Link(k) } else { .CloseApp(k) })
+                }
+            }
+            y += px(a, 24)
+        }
+    }
+    let bh = px(a, 34)
+    let by = b.y + b.h - bh - px(a, 16)
+    f.p.text(bfe.draw.at(x, by, in_ - px(a, 230), bh), bfe.draw.SMALL, bfe.draw.WARN, a.note)
+    let yes = bfe.draw.at(b.x + b.w - px(a, 138), by, px(a, 116), bh)
+    f.p.round(yes, px(a, 7), if hot(a, yes) { bfe.draw.BRIGHT } else { bfe.draw.BLOOD })
+    f.p.center(yes, bfe.draw.BOLD, bfe.draw.TEXT, w.yes)
+    f.hit(yes, .Yes)
+    if !(a.question is .Locked | .About) {
+        let no = bfe.draw.at(yes.x - px(a, 98), by, px(a, 88), bh)
+        f.p.round(no, px(a, 7), if hot(a, no) { bfe.draw.HOVER } else { bfe.draw.RAISED })
+        f.p.center(no, bfe.draw.BODY, bfe.draw.SOFT, "Cancel")
+        f.hit(no, .No)
+    }
+}

@@ -1,0 +1,193 @@
+/// Byte-level text work: case folding, the 64 letter classes, and the SIMD scanner.
+namespace bfe.text
+
+/// Longest search term, in bytes. Segments overlap by this much, so a match is never cut in two.
+pub const MAX_TERM: u64 = 200
+/// Zero bytes kept after a text, so 32-byte loads near its end stay inside it.
+pub const PAD: u64 = 512
+
+@inline(always)
+pub fn fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 0x20 } else { b } }
+
+/// Lower-cases ASCII only; other scripts (Hindi, Urdu, Chinese) have no case or keep theirs.
+pub fn folded(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    for b in d { out.push(fold(b)) }
+    out
+}
+
+/// One of 64 classes. Letters and digits get their own; the rest share. Sharing only costs a
+/// little extra checking, never a missed match.
+fn class(raw: u8) -> u64 {
+    let b = fold(raw)
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u64() + 1 }
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() + 27 }
+    if b == 0 { return 0 }
+    if b == ' ' { return 37 }
+    if b == '_' { return 38 }
+    if b == '.' { return 39 }
+    if b == '-' { return 40 }
+    if b == '/' { return 41 }
+    if b == '(' { return 42 }
+    if b == ')' { return 43 }
+    if b == '"' { return 44 }
+    if b == '\n' { return 45 }
+    if b == ':' { return 46 }
+    if b == '=' { return 47 }
+    if b >= 128 { return (b & 63).to_u64() }
+    48 + (b & 15).to_u64()
+}
+
+pub fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256 { t[i] = class(i.to_u8()).to_u8() }
+    t
+}
+
+/// The number of three-letter keys: 64 * 64 * 64.
+pub const KEYS: u64 = 262144
+
+@inline(always)
+pub fn key(a: u8, b: u8, c: u8) -> u64 { (class(a) << 12) | (class(b) << 6) | class(c) }
+
+/// A folded search term with the two probe bytes the scanner looks for first.
+pub struct Needle {
+    pub bytes: Vec<u8>
+    i: u64
+    j: u64
+    a: u8
+    b: u8
+    am: u8
+    bm: u8
+}
+
+fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+pub fn needle(term: [u8]) -> Needle {
+    let f = folded(term)
+    let (i, j): (u64, u64) = if f.len() >= 2 { std.bytes.find_pair_offsets(f) } else { (0, 0) }
+    Needle { i, j, a: f[i], b: f[j], am: if letter(f[i]) { 0x20 } else { 0 }, bm: if letter(f[j]) { 0x20 } else { 0 }, bytes: move f }
+}
+
+@inline
+fn same(d: [u8], at: u64, n: [u8]) -> bool {
+    for k in 0..n.len() {
+        if fold(d[at + k]) != n[k] { return false }
+    }
+    true
+}
+
+@inline(always)
+fn word(b: u8) -> bool { let c = fold(b); (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// What a scan found: how many matches, where the first few are, and whether one is a whole word.
+@derive(Copy)
+pub struct Hits {
+    pub count: u64
+    pub whole: bool
+    pub next: u64
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+pub fn no_hits() -> Hits { Hits { count: 0, whole: false, next: 0, a: 0, b: 0, c: 0 } }
+
+/// Counts matches that start in `d[from..to]`, left to right without overlap, as ripgrep does.
+/// `end` is where the text stops; `d` must hold `PAD` more bytes after it.
+@overflow(wrap)
+pub fn scan(d: [u8], from: u64, to: u64, end: u64, n: Needle, mut h: Hits) {
+    let len = n.bytes.len()
+    if end < len { return }
+    let last = std.num.min(to, end - len + 1)
+    let va = std.simd.u8x32.splat(n.a)
+    let vb = std.simd.u8x32.splat(n.b)
+    let ma = std.simd.u8x32.splat(n.am)
+    let mb = std.simd.u8x32.splat(n.bm)
+    let p = std.num.max(from, h.next)
+    while p < last {
+        let x = std.simd.u8x32.load_slice(d, p + n.i) | ma
+        let y = std.simd.u8x32.load_slice(d, p + n.j) | mb
+        let m = std.simd.boolx32.bitmask((x == va) & (y == vb))
+        while m != 0 {
+            let at = p + std.u32.trailing_zeros(m).to_u64()
+            m = m & (m - 1)
+            if at >= last { return }
+            if at >= h.next && same(d, at, n.bytes) {
+                if h.count == 0 { h.a = at } else if h.count == 1 { h.b = at } else if h.count == 2 { h.c = at }
+                h.count += 1
+                h.next = at + len
+                if !h.whole && (at == 0 || !word(d[at - 1])) && !word(d[at + len]) { h.whole = true }
+            }
+        }
+        p += 32
+    }
+}
+
+fn padded(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    for _ in 0..PAD { v.push(0) }
+    v
+}
+
+fn count(s: str, term: str) -> u64 {
+    let h = no_hits()
+    scan(padded(s), 0, s.len(), s.len(), needle(term), mut h)
+    h.count
+}
+
+test "scan ignores ASCII case, does not overlap, and finds every offset" {
+    assert count("Hello hello HELLO", "hello") == 3
+    assert count("aaaaa", "aa") == 2
+    assert count("", "x") == 0
+    assert count("ab", "abc") == 0
+    assert count("नमस्ते दुनिया नमस्ते", "नमस्ते") == 2
+    for lead in 0..70 {
+        let s = ""
+        for _ in 0..lead { s.push(".") }
+        s.push("Needle")
+        assert count(s, "needle") == 1
+    }
+}
+
+/// UTF-16 (common in Windows files) to UTF-8.
+pub fn from_utf16(d: [u8], big: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let i: u64 = 2
+    while i + 1 < d.len() {
+        let u = if big { std.bytes.load_u16_be(d, i) } else { std.bytes.load_u16_le(d, i) }.to_u32()
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < d.len() {
+            let w = if big { std.bytes.load_u16_be(d, i) } else { std.bytes.load_u16_le(d, i) }.to_u32()
+            if w >= 0xDC00 && w < 0xE000 {
+                i += 2
+                u = 0x10000 + ((u - 0xD800) << 10) + (w - 0xDC00)
+            }
+        }
+        push_char(mut out, u)
+    }
+    out
+}
+
+pub fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+test "UTF-16 becomes UTF-8" {
+    let v = from_utf16([0xFF, 0xFE, 0x41, 0, 0x28, 0x09, 0x3D, 0xD8, 0x00, 0xDE], false)
+    assert v.to_str()? == "Aन😀"
+}

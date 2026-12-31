@@ -1,0 +1,383 @@
+/// Making and joining PDF files. Everything is done here, on this computer: no library, no upload.
+namespace bfe.pdf
+
+pub struct Page { pub w: u64, pub h: u64, pub jpeg: Vec<u8> }
+
+fn begin(mut out: std.bytes.Bytes, mut at: Vec<u64>) {
+    at.push(out.len())
+    out.push_str("${at.len()} 0 obj\n")
+}
+
+fn finish(mut out: std.bytes.Bytes, at: Vec<u64>, root: u64) {
+    let start = out.len()
+    out.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for x in at {
+        let s = "$x"
+        for _ in s.len()..10 { out.push_byte('0') }
+        out.push_str("$s 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${at.len() + 1} /Root $root 0 R >>\nstartxref\n$start\n%%EOF\n")
+}
+
+/// One A4 page per picture, turned to suit it, with a small margin.
+pub fn from_pictures(pages: Vec<Page>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: Vec<u64> = []
+    out.push_str("%PDF-1.4\n%✓\n")
+    begin(mut out, mut at)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    begin(mut out, mut at)
+    out.push_str("<< /Type /Pages /Count ${pages.len()} /Kids [")
+    for i in 0..pages.len() { out.push_str("${3 + i * 3} 0 R ") }
+    out.push_str("] >>\nendobj\n")
+    for i in 0..pages.len() {
+        let w = std.num.max(1, pages[i].w)
+        let h = std.num.max(1, pages[i].h)
+        let (pw, ph): (u64, u64) = if w > h { (842, 595) } else { (595, 842) }
+        // Fit inside the margins without changing the shape.
+        let bw = pw - 36
+        let bh = ph - 36
+        let (dw, dh): (u64, u64) = if w * bh > h * bw { (bw, std.num.max(1, h * bw / w)) } else { (std.num.max(1, w * bh / h), bh) }
+        begin(mut out, mut at)
+        out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pw $ph] /Contents ${4 + i * 3} 0 R /Resources << /XObject << /I ${5 + i * 3} 0 R >> >> >>\nendobj\n")
+        let draw = "q $dw 0 0 $dh ${(pw - dw) / 2} ${(ph - dh) / 2} cm /I Do Q"
+        begin(mut out, mut at)
+        out.push_str("<< /Length ${draw.len()} >>\nstream\n$draw\nendstream\nendobj\n")
+        begin(mut out, mut at)
+        out.push_str("<< /Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pages[i].jpeg.len()} >>\nstream\n")
+        out.push_bytes(pages[i].jpeg)
+        out.push_str("\nendstream\nendobj\n")
+    }
+    finish(mut out, at, 1)
+    out
+}
+
+fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn mark(b: u8) -> bool { b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' || b == '/' || b == '%' }
+
+fn skip(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        if space(d[i]) { i += 1 } else if d[i] == '%' {
+            while i < d.len() && d[i] != '\n' && d[i] != '\r' { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+fn number(d: [u8], from: u64, mut n: u64) -> u64 {
+    let i = from
+    n = 0
+    while i < d.len() && digit(d[i]) && i - from < 12 {
+        n = n * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    i
+}
+
+/// The end of the token at `i`: a string, name, number, word or bracket.
+fn token(d: [u8], i: u64) -> u64 {
+    let j = i + 1
+    if d[i] == '(' {
+        let deep: u64 = 1
+        while j < d.len() && deep > 0 {
+            if d[j] == '\\' { j += 1 } else if d[j] == '(' { deep += 1 } else if d[j] == ')' { deep -= 1 }
+            j += 1
+        }
+        return std.num.min(j, d.len())
+    }
+    if d[i] == '<' && j < d.len() && d[j] != '<' {
+        while j < d.len() && d[j] != '>' { j += 1 }
+        return std.num.min(j + 1, d.len())
+    }
+    if (d[i] == '<' || d[i] == '>') && j < d.len() && d[j] == d[i] { return j + 1 }
+    if mark(d[i]) && d[i] != '/' { return j }
+    while j < d.len() && !space(d[j]) && !mark(d[j]) { j += 1 }
+    j
+}
+
+/// If "N G R" starts at `i`, the object's number and where it ends.
+fn reference(d: [u8], i: u64, mut n: u64) -> u64 {
+    let g: u64 = 0
+    let a = number(d, i, mut n)
+    if a == i || a >= d.len() || !space(d[a]) { return 0 }
+    let b = skip(d, a)
+    let c = number(d, b, mut g)
+    if c == b || c >= d.len() || !space(d[c]) { return 0 }
+    let r = skip(d, c)
+    if r < d.len() && d[r] == 'R' && (r + 1 == d.len() || space(d[r + 1]) || mark(d[r + 1])) { r + 1 } else { 0 }
+}
+
+/// Where the value of `key` starts in the outermost dictionary of `d`, or 0.
+fn value(d: [u8], key: [u8]) -> u64 {
+    let i = skip(d, 0)
+    let deep: u64 = 0
+    let is_key = true
+    while i < d.len() {
+        let e = token(d, i)
+        let t = d[i..e]
+        if t.eq(b"<<") || t.eq(b"[") {
+            deep += 1
+        } else if t.eq(b">>") || t.eq(b"]") {
+            if deep <= 1 { return 0 }
+            deep -= 1
+            if deep == 1 { is_key = true }
+        } else if deep == 1 {
+            if is_key && t.eq(key) {
+                let v = skip(d, e)
+                return if v < d.len() { v } else { 0 }
+            }
+            if is_key { is_key = false } else {
+                let n: u64 = 0
+                let r = reference(d, i, mut n)
+                if r > 0 { e = r }
+                is_key = true
+            }
+        }
+        i = skip(d, e)
+    }
+    0
+}
+
+fn number_of(d: [u8], key: [u8]) -> Option<u64> {
+    let at = value(d, key)
+    let n: u64 = 0
+    if at == 0 || reference(d, at, mut n) > 0 || number(d, at, mut n) == at { return .None }
+    .Some(n)
+}
+
+fn target_of(d: [u8], key: [u8]) -> u64 {
+    let at = value(d, key)
+    let n: u64 = 0
+    if at > 0 && reference(d, at, mut n) > 0 { n } else { 0 }
+}
+
+fn names(d: [u8], key: [u8], want: [u8]) -> bool {
+    let at = value(d, key)
+    at > 0 && d[at..token(d, at)].eq(want)
+}
+
+fn find(d: [u8], from: u64, what: [u8]) -> u64 {
+    let i = from
+    while i + what.len() <= d.len() {
+        i = d.find_byte(i, d.len(), what[0])
+        if i + what.len() > d.len() { break }
+        if d[i..i + what.len()].eq(what) { return i }
+        i += 1
+    }
+    d.len()
+}
+
+/// One object: its dictionary or value, and its raw stream if it has one.
+struct Thing { body: Vec<u8>, stream: Vec<u8>, full: bool }
+
+struct File { things: Map<u64, Thing>, root: u64, locked: bool }
+
+/// Reads every object in the file. Scanning, rather than trusting the file's own table of
+/// contents, also reads files whose table is damaged. Later copies of an object replace earlier.
+fn load(d: [u8]) -> File {
+    let f = File { things: Map.new(), root: 0, locked: false }
+    let i: u64 = 0
+    while i < d.len() {
+        i = skip(d, i)
+        if i >= d.len() { break }
+        let n: u64 = 0
+        let g: u64 = 0
+        let a = if digit(d[i]) { number(d, i, mut n) } else { i }
+        let b = skip(d, a)
+        let c = if a > i && b > a { number(d, b, mut g) } else { b }
+        let o = skip(d, c)
+        if a > i && c > b && o + 3 <= d.len() && d[o..o + 3].eq(b"obj") {
+            i = object(d, o + 3, n, mut f)
+        } else if d[i] == 't' && i + 7 <= d.len() && d[i..i + 7].eq(b"trailer") {
+            i = skip(d, i + 7)
+            let e = body_end(d, i)
+            head(d[i..e], mut f)
+            i = std.num.max(e, i + 1)
+        } else {
+            i = token(d, i)
+        }
+    }
+    f
+}
+
+fn head(t: [u8], mut f: File) {
+    let r = target_of(t, b"/Root")
+    if r > 0 { f.root = r }
+    if value(t, b"/Encrypt") > 0 { f.locked = true }
+}
+
+/// The end of the value that starts at `i`: just before `stream` or `endobj`.
+fn body_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    let deep: u64 = 0
+    while i < d.len() {
+        let e = token(d, i)
+        let t = d[i..e]
+        if t.eq(b"<<") || t.eq(b"[") { deep += 1 }
+        if t.eq(b">>") || t.eq(b"]") {
+            if deep <= 1 { return e }
+            deep -= 1
+        }
+        if t.eq(b"endobj") || t.eq(b"stream") || t.eq(b"startxref") { return i }
+        i = skip(d, e)
+    }
+    d.len()
+}
+
+fn object(d: [u8], from: u64, n: u64, mut f: File) -> u64 {
+    let i = skip(d, from)
+    let e = body_end(d, i)
+    let t = Thing { body: d[i..e].to_vec(), stream: [], full: false }
+    let s = skip(d, e)
+    if s + 6 <= d.len() && d[s..s + 6].eq(b"stream") {
+        s += 6
+        if s < d.len() && d[s] == '\r' { s += 1 }
+        if s < d.len() && d[s] == '\n' { s += 1 }
+        let stop = s + (number_of(t.body, b"/Length") ?? d.len())
+        // Trust the length only when "endstream" really follows it.
+        let ok = stop < d.len() && skip(d, stop) + 9 <= d.len() && d[skip(d, stop)..skip(d, stop) + 9].eq(b"endstream")
+        if !ok {
+            let z = find(d, s, b"endstream")
+            stop = z
+            if stop > s && d[stop - 1] == '\n' { stop -= 1 }
+            if stop > s && d[stop - 1] == '\r' { stop -= 1 }
+        }
+        t.stream = d[s..stop].to_vec()
+        t.full = true
+        e = std.num.min(d.len(), find(d, stop, b"endstream") + 9)
+    }
+    if names(t.body, b"/Type", b"/XRef") {
+        head(t.body, mut f)
+    } else if names(t.body, b"/Type", b"/ObjStm") {
+        unpack(t, mut f)
+    } else {
+        f.things.insert(n, t)
+    }
+    let q = skip(d, e)
+    if q + 6 <= d.len() && d[q..q + 6].eq(b"endobj") { q + 6 } else { std.num.max(e, from + 1) }
+}
+
+/// Newer files keep many small objects compressed together; this takes them out.
+fn unpack(t: Thing, mut f: File) {
+    let .Some(count) = number_of(t.body, b"/N") else { return }
+    let .Some(first) = number_of(t.body, b"/First") else { return }
+    let raw = t.stream.clone()
+    if value(t.body, b"/Filter") > 0 {
+        let .Some(x) = (try std.compress.deflate.inflate_raw(t.stream.view_of()[std.num.min(2, t.stream.len())..t.stream.len()], 268435456)).ok() else { return }
+        raw = x
+    }
+    if first > raw.len() { return }
+    let ids: Vec<u64> = []
+    let i: u64 = 0
+    for _ in 0..count * 2 {
+        let n: u64 = 0
+        i = skip(raw, i)
+        i = number(raw, i, mut n)
+        ids.push(n)
+    }
+    for k in 0..count {
+        let a = first + ids[k * 2 + 1]
+        let b = if k + 1 < count { first + ids[k * 2 + 3] } else { raw.len() }
+        if a < b && b <= raw.len() { f.things.insert(ids[k * 2], Thing { body: raw.view_of()[a..b].to_vec(), stream: [], full: false }) }
+    }
+}
+
+/// Copies a value, pointing its references at the objects' new numbers.
+fn copy(d: [u8], map: Map<u64, u64>, mut out: std.bytes.Bytes) {
+    let i = skip(d, 0)
+    while i < d.len() {
+        let n: u64 = 0
+        let r = if digit(d[i]) { reference(d, i, mut n) } else { 0 }
+        if r > 0 {
+            if map.lookup(n) is .Some(m) { out.push_str("$m 0 R") } else { out.push_str("null") }
+            i = r
+        } else {
+            let e = token(d, i)
+            out.push_bytes(d[i..e])
+            i = e
+        }
+        let next = skip(d, i)
+        if next > i { out.push_byte(' ') }
+        i = next
+    }
+}
+
+pub struct Joined { pub bytes: std.bytes.Bytes, pub pages: u64, pub bad: str }
+
+/// Joins whole files in order. Pages are copied as they are, so nothing loses quality. `bad` names
+/// the first file that could not be used, and then there is no result.
+pub fn join(files: Vec<Vec<u8>>, titles: Vec<str>) -> Joined {
+    let out = std.bytes.Bytes.new()
+    let at: Vec<u64> = []
+    out.push_str("%PDF-1.7\n%✓\n")
+    let tops: Vec<u64> = []
+    let pages: u64 = 0
+    begin(mut out, mut at)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    at.push(0)
+    for k in 0..files.len() {
+        let f = load(files[k])
+        if f.locked { return Joined { bytes: out, pages: 0, bad: "${titles[k]} is protected with a password" } }
+        let top = if f.things.get_view(f.root) is .Some(c) { target_of(c.body, b"/Pages") } else { 0 }
+        let n = if f.things.get_view(top) is .Some(p) { number_of(p.body, b"/Count") ?? 0 } else { 0 }
+        if n == 0 { return Joined { bytes: out, pages: 0, bad: "${titles[k]} is not a readable PDF" } }
+        pages += n
+        let map: Map<u64, u64> = Map.new()
+        let next = at.len() + 1
+        for id in f.things.keys_view() {
+            map.insert(id, next)
+            next += 1
+        }
+        tops.push(map.lookup(top) ?? 0)
+        for id in f.things.keys_view() {
+            begin(mut out, mut at)
+            if f.things.get_view(id) is .Some(t) {
+                if id == top {
+                    out.push_str("<< /Parent 2 0 R ")
+                    copy(t.body.view_of()[std.num.min(2, t.body.len())..t.body.len()], map, mut out)
+                } else {
+                    copy(t.body, map, mut out)
+                }
+                if t.full {
+                    out.push_str("\nstream\n")
+                    out.push_bytes(t.stream)
+                    out.push_str("\nendstream")
+                }
+            }
+            out.push_str("\nendobj\n")
+        }
+    }
+    at[1] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Count $pages /Kids [")
+    for t in tops { out.push_str("$t 0 R ") }
+    out.push_str("] >>\nendobj\n")
+    finish(mut out, at, 1)
+    Joined { bytes: out, pages, bad: "" }
+}
+
+fn small(w: u64) -> Vec<u8> { std.bytes.Bytes.into_vec(from_pictures([Page { w, h: 10, jpeg: [0xFF, 0xD8, ')', '(', 0xFF, 0xD9] }, Page { w: 5, h: 10, jpeg: [1, 2] }])) }
+
+test "pictures become pages, and joined files keep all of them" {
+    let j = join([small(20), small(3), small(7)], ["a", "b", "c"])
+    assert j.bad == "" && j.pages == 6
+    let again = join([std.bytes.Bytes.into_vec(move j.bytes), small(1)], ["j", "d"])
+    assert again.bad == "" && again.pages == 8
+}
+
+test "broken and locked files are refused by name" {
+    assert join([small(1), [1, 2, 3]], ["a", "b"]).bad == "b is not a readable PDF"
+    let l = std.bytes.of_str("1 0 obj << /Pages 2 0 R >> endobj trailer << /Root 1 0 R /Encrypt 5 0 R >>")
+    assert join([l], ["x"]).bad == "x is protected with a password"
+    let cut = small(4)
+    for n in 0..cut.len() { assert join([cut.slice(0, n)], ["t"]).pages <= 2 }
+}
+
+test "references are found but numbers and strings are left alone" {
+    let m: Map<u64, u64> = Map.new()
+    m.insert(7, 42)
+    let o = std.bytes.Bytes.new()
+    copy(b"<< /A 7 0 R /B [1 0 7 0 R 9 0 R] /C (7 0 R) /D 7 >>", m, mut o)
+    assert o.to_str()? == "<< /A 42 0 R /B [1 0 42 0 R null] /C (7 0 R) /D 7 >>"
+}

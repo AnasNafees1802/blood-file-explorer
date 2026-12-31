@@ -1,0 +1,144 @@
+/// Names, sizes, dates and file kinds, the way they are shown.
+namespace bfe.format
+
+pub fn leaf(path: str) -> str { bfe.shard.leaf(path) }
+pub fn ext(path: str) -> str { bfe.shard.ext(path) }
+
+/// The folder a path is in, or nothing at the top of a drive.
+pub fn parent(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { "" } else { path[0..i - 1].clone() }
+}
+
+/// The name without its extension.
+pub fn stem(name: str) -> str {
+    let e = ext(name)
+    if e.is_empty() { name.clone() } else { name[0..name.len() - e.len() - 1].clone() }
+}
+
+pub fn size(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let unit: u64 = 1024
+    for u in ["KB", "MB", "GB", "TB"] {
+        if n < unit * 1000 || u == "TB" {
+            let t = n * 10 / unit
+            return if t < 100 { "${t / 10}.${t % 10} $u" } else { "${std.num.max(1, t / 10)} $u" }
+        }
+        unit = unit * 1024
+    }
+    ""
+}
+
+pub fn count(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${grouped(n)} ${one}s" } }
+
+pub fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// Reads "50", "50 KB" or "1.5 mb" as a number of bytes. A bare number means KB, as forms do.
+pub fn bytes_of(text: str) -> Option<u64> {
+    let t = std.text.from_utf8_lossy(bfe.text.folded(text.trim()))
+    let i: u64 = 0
+    while i < t.len() && ((t.byte(i) >= '0' && t.byte(i) <= '9') || t.byte(i) == '.') { i += 1 }
+    let .Some(x) = (try std.num.parse_f64(t[0..i])).ok() else { return .None }
+    let u = t[i..t.len()].trim()
+    let by: f64 = if u == "" || u == "k" || u == "kb" { 1024.0 } else if u == "m" || u == "mb" { 1048576.0 } else if u == "b" { 1.0 } else { return .None }
+    if x <= 0.0 || x > 100000.0 { return .None }
+    .Some((x * by).to_u64())
+}
+
+pub struct Date { pub y: i64, pub m: i64, pub d: i64, pub hour: i64, pub min: i64, pub day: i64 }
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Splits nanoseconds since 1970, moved by `minutes` from UTC, into calendar parts.
+pub fn date(ns: i64, minutes: i64) -> Date {
+    let s = ns / 1000000000 + minutes * 60
+    let day = s / 86400
+    let left = s % 86400
+    // Howard Hinnant's civil-from-days, for dates after 1970.
+    let z = day + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Date { y: yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d: doy - (153 * mp + 2) / 5 + 1, hour: left / 3600, min: left % 3600 / 60, day }
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn when(ns: i64, now: i64, minutes: i64) -> str {
+    if ns <= 0 { return "" }
+    let t = date(ns, minutes)
+    let n = date(now, minutes)
+    let clock = "${two(t.hour)}:${two(t.min)}"
+    if t.day == n.day { return "Today $clock" }
+    if t.day + 1 == n.day { return "Yesterday $clock" }
+    "${t.d} ${MONTHS[(t.m - 1).to_u64()]} ${t.y} $clock"
+}
+
+test "sizes, counts and dates read naturally" {
+    assert size(0) == "0 B" && size(1023) == "1023 B" && size(51200) == "50 KB" && size(1572864) == "1.5 MB" && size(5000000000000) == "4.5 TB"
+    assert grouped(1234567) == "1,234,567" && count(1, "file") == "1 file" && count(1200, "item") == "1,200 items"
+    assert bytes_of("50") == .Some(51200) && bytes_of(" 1.5 MB ") == .Some(1572864) && bytes_of("abc") == .None && bytes_of("0") == .None && bytes_of("5 cm") == .None
+    let d = date(1709210096000000000, 0)
+    assert d.y == 2024 && d.m == 2 && d.d == 29 && d.hour == 12 && d.min == 34
+    assert when(1709210096000000000, 1709210096000000000, 330) == "Today 18:04"
+    assert when(1709210096000000000, 1709310096000000000, 0) == "Yesterday 12:34"
+    assert when(1709210096000000000, 1809310096000000000, 0) == "29 Feb 2024 12:34"
+    assert parent("D:/a/b") == "D:/a" && parent("D:/a") == "D:" && parent("D:") == "" && stem("a.b.txt") == "a.b" && stem(".env") == ".env"
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Folder, Image, Video, Audio, Pdf, Word, Sheet, Slides, Text, Code, Archive, App, Other }
+
+const KINDS: [(Kind, str); 11] = [
+    (.Image, " jpg jpeg png gif bmp webp heic heif tif tiff ico jfif avif svg "),
+    (.Video, " mp4 mkv mov avi webm wmv m4v flv 3gp "),
+    (.Audio, " mp3 wav flac m4a aac ogg wma opus "),
+    (.Pdf, " pdf "),
+    (.Word, " doc docx docm odt rtf "),
+    (.Sheet, " xls xlsx xlsm csv ods tsv "),
+    (.Slides, " ppt pptx pptm odp "),
+    (.Text, " txt md log ini cfg conf nfo srt "),
+    (.Code, " blood rs c h cpp hpp cs java js mjs ts tsx jsx py go rb php html css scss json xml yaml yml toml sh ps1 bat cmd sql vue kt swift dart lua "),
+    (.Archive, " zip rar 7z tar gz tgz bz2 xz zst "),
+    (.App, " exe msi lnk appx msix "),
+]
+
+pub fn kind(name: str, dir: bool) -> Kind {
+    if dir { return .Folder }
+    let e = " ${ext(name)} "
+    for k in KINDS {
+        if k.1.contains(e) { return k.0 }
+    }
+    .Other
+}
+
+pub fn described(name: str, dir: bool) -> str {
+    let e = std.text.from_utf8_lossy([if b >= 'a' && b <= 'z' { b - 32 } else { b } for b in std.bytes.of_str(ext(name))])
+    match kind(name, dir) {
+        .Folder => "Folder",
+        .Image => "$e image",
+        .Video => "$e video",
+        .Audio => "$e audio",
+        .Pdf => "PDF",
+        .Word => "Document",
+        .Sheet => "Spreadsheet",
+        .Slides => "Slides",
+        .Text => "Text",
+        .Code => "$e code",
+        .Archive => "$e archive",
+        .App => if e == "LNK" { "Shortcut" } else { "Program" },
+        .Other => if e.is_empty() { "File" } else { "$e file" },
+    }
+}

@@ -1,0 +1,453 @@
+/// Everything that can take time, done on worker threads. The window sends a `Job` and later
+/// receives a `Done`, so it never waits for a disk.
+namespace bfe.work
+
+bundle Os = { std.sys.Fs, std.sys.Clock, bfe.win.Find, bfe.win.Host }
+
+@derive(Copy, Eq)
+pub enum Tool { Fit, Jpeg, Png, Pictures, Join, Zip, Unzip, Checksum, Index }
+
+pub enum Job {
+    List { pane: u64, gen: u64, path: str }
+    Sizes { pane: u64, gen: u64, paths: Vec<str>, rows: Vec<u64> }
+    Thumb { id: u64, path: str, size: u64 }
+    Look { path: str, dir: bool }
+    Move { kind: i32, paths: Vec<str>, dest: str }
+    /// Puts each file where the matching line says: renames, tidying up and undo.
+    Place { from: Vec<str>, to: Vec<str>, label: str, undoing: bool, dirs: Vec<str> }
+    Folder { path: str }
+    Use { tool: Tool, paths: Vec<str>, text: str, dir: str }
+    Lockers { paths: Vec<str> }
+    Run { verb: i32, path: str }
+}
+
+/// How to take something back: put `from` where `to` says, or recycle what was made. `dirs` are
+/// folders that were made on the way and go again if they are empty.
+pub struct Undo { pub label: str, pub from: Vec<str>, pub to: Vec<str>, pub made: bool, pub dirs: Vec<str> }
+
+pub fn no_undo() -> Undo { Undo { label: "", from: [], to: [], made: false, dirs: [] } }
+
+pub enum Done {
+    Listed { pane: u64, gen: u64, ok: bool, more: bool, folder: bfe.folder.Folder, picked: Vec<u64> }
+    Sized { pane: u64, gen: u64, row: u64, path: str, bytes: u64 }
+    Thumbed { id: u64, w: u64, h: u64 }
+    Looked { path: str, text: str, note: str }
+    Finished { text: str, bad: bool, undo: Undo, show: str }
+    Locked { text: str }
+}
+
+/// The channels between the window and the workers. The numbers let a newer request stop an older
+/// one that is still running.
+pub struct Bus {
+    pub quick: std.sync.Channel<Job>
+    pub thumbs: std.sync.Channel<Job>
+    pub sizes: std.sync.Channel<Job>
+    pub find: std.sync.Channel<Job>
+    pub heavy: std.sync.Channel<Job>
+    pub done: std.sync.Channel<Done>
+    pub size_now: Atomic<u64>
+    pub find_now: Atomic<u64>
+    /// Progress of a copy: how much is done, of how much. Setting `halt` stops it.
+    pub moved: Atomic<u64>
+    pub total: Atomic<u64>
+    pub halt: Atomic<u64>
+}
+
+pub fn Bus.new() -> Bus {
+    Bus { quick: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), sizes: std.sync.Channel.new(0), find: std.sync.Channel.new(0), heavy: std.sync.Channel.new(0), done: std.sync.Channel.new(0), size_now: Atomic.new(0u64), find_now: Atomic.new(0u64), moved: Atomic.new(0u64), total: Atomic.new(0u64), halt: Atomic.new(0u64) }
+}
+
+pub fn Bus.close(b: Bus) {
+    b.size_now.store(0, .Release)
+    b.find_now.store(0, .Release)
+    b.halt.store(1, .Release)
+    std.sync.Channel.close(b.quick)
+    std.sync.Channel.close(b.thumbs)
+    std.sync.Channel.close(b.sizes)
+    std.sync.Channel.close(b.find)
+    std.sync.Channel.close(b.heavy)
+}
+
+pub fn Bus.free(move b: Bus) {
+    let Bus { quick, thumbs, sizes, find, heavy, done, size_now: _, find_now: _, moved: _, total: _, halt: _ } = b
+    std.sync.Channel.release(move quick)
+    std.sync.Channel.release(move thumbs)
+    std.sync.Channel.release(move sizes)
+    std.sync.Channel.release(move find)
+    std.sync.Channel.release(move heavy)
+    std.sync.Channel.release(move done)
+}
+
+pub fn Bus.ask(b: Bus, move j: Job) {
+    let _ = match j {
+        .List { path, .. } => if virtual(path) { b.find.send(move j).is_ok() } else { b.quick.send(move j).is_ok() },
+        .Look { .. } => b.quick.send(move j).is_ok(),
+        .Sizes { .. } => b.sizes.send(move j).is_ok(),
+        .Thumb { .. } => b.thumbs.send(move j).is_ok(),
+        _ => b.heavy.send(move j).is_ok(),
+    }
+}
+
+/// Paths such as `recent:` or `find:D:/x|bill` name a gathered list rather than a folder.
+pub fn virtual(path: str) -> bool {
+    path == "home:" || path == "recent:" || path == "shelf:" || path.starts_with("find:") || path.starts_with("same:")
+}
+
+fn tell(b: Bus, move d: Done) needs { bfe.win.Host } {
+    let _ = b.done.send(move d).is_ok()
+    bfe.win.Host.wake()
+}
+
+fn said(text: str, bad: bool) -> Done { Done.Finished { text: text.clone(), bad, undo: no_undo(), show: "" } }
+
+pub struct Setup { pub home: str, pub recent: Vec<str> }
+
+/// Runs jobs from one channel until the window closes it.
+pub fn serve(b: Bus, jobs: std.sync.Channel<Job>, s: Setup) needs { bfe.work.Os, std.tasks.Tasks } {
+    let tree = Tree { root: "", at: 0, folder: bfe.folder.empty("") }
+    while (try jobs.recv()).ok() is .Some(j) {
+        run(b, j, s, mut tree)
+    }
+}
+
+fn run(b: Bus, j: Job, s: Setup, mut tree: Tree) needs { bfe.work.Os, std.tasks.Tasks } {
+    match j {
+        .List { pane, gen, path } => if virtual(path) { gather(b, pane, gen, path, s, mut tree) } else { list(b, pane, gen, path) },
+        .Sizes { pane, gen, paths, rows } => sizes(b, pane, gen, paths, rows),
+        .Thumb { id, path, size } => {
+            let r = bfe.win.Host.thumbnail(id.to_i32(), path, size.to_i32(), 0).to_i64() & 0xFFFFFFFF
+            tell(b, Done.Thumbed { id, w: (r >> 16).to_u64(), h: (r & 0xFFFF).to_u64() })
+        },
+        .Look { path, dir } => look(b, path, dir),
+        .Move { kind, paths, dest } => transfer(b, kind, paths, dest),
+        .Place { from, to, label, undoing, dirs } => place(b, from, to, label, undoing, dirs),
+        .Folder { path } => {
+            let c = bfe.win.Host.make_folder(path)
+            tell(b, if c == 0 { Done.Finished { text: "", bad: false, undo: Undo { label: "new folder", from: [path.clone()], to: [], made: true, dirs: [] }, show: path.clone() } } else { said(bfe.win.wrong(c), true) })
+        },
+        .Lockers { paths } => tell(b, Done.Locked { text: bfe.win.lockers(paths) }),
+        .Run { verb, path } => {
+            let c = bfe.win.Host.run(verb, path)
+            // 1223 is the person saying no to Windows' own question.
+            if c != 0 && c != 1223 { tell(b, said("Could not open ${bfe.format.leaf(path)}: ${bfe.win.wrong(c)}", true)) }
+        },
+        .Use { tool, paths, text, dir } => bfe.tools.run(b, tool, paths, text, dir, s),
+    }
+}
+
+pub fn finish(b: Bus, text: str, bad: bool, made: str) needs { bfe.win.Host } {
+    let u = if made.is_empty() { no_undo() } else { Undo { label: "making ${bfe.format.leaf(made)}", from: [made.clone()], to: [], made: true, dirs: [] } }
+    tell(b, Done.Finished { text: text.clone(), bad, undo: u, show: made.clone() })
+}
+
+fn list(b: Bus, pane: u64, gen: u64, path: str) needs { bfe.work.Os } {
+    let f = bfe.folder.empty(path)
+    let ok = bfe.win.read(path, mut f)
+    tell(b, Done.Listed { pane, gen, ok, more: false, folder: f, picked: [] })
+}
+
+fn whole(path: str) -> bfe.folder.Folder needs { bfe.win.Find } {
+    let f = bfe.folder.empty(path)
+    let _ = bfe.win.read(path, mut f)
+    f
+}
+
+/// Adds up what is inside each folder, several folders at a time.
+fn sizes(b: Bus, pane: u64, gen: u64, paths: Vec<str>, rows: Vec<u64>) needs { bfe.work.Os, std.tasks.Tasks } {
+    for k in 0..paths.len() {
+        let total: u64 = 0
+        let level: Vec<str> = [paths[k].clone()]
+        while level.len() > 0 {
+            if b.size_now.load(.Acquire) != gen { return }
+            let from = level.len() - std.num.min(64, level.len())
+            let part: Vec<str> = [level[i].clone() for i in from..level.len()]
+            level.truncate(from)
+            for f in std.tasks.par_map_dynamic(part, 1, { p => whole(p) }) {
+                for i in 0..f.rows.len() {
+                    let r = f.rows[i]
+                    if (r.flags & bfe.folder.LINK) != 0 { continue }
+                    if r.is_dir() { level.push(f.full(i)) } else { total += r.size }
+                }
+            }
+        }
+        tell(b, Done.Sized { pane, gen, row: rows[k], path: paths[k].clone(), bytes: total })
+    }
+}
+
+/// Everything under one folder, kept so that each further letter of a search is instant.
+struct Tree { root: str, at: u64, folder: bfe.folder.Folder }
+
+const FRESH: u64 = 60000000000
+const MOST: u64 = 5000
+
+fn matches(name: [u8], words: Vec<Vec<u8>>) -> bool {
+    for w in words {
+        if !bfe.folder.holds(name, w) { return false }
+    }
+    true
+}
+
+/// Where the last part of a path starts.
+fn leaf_at(n: [u8]) -> u64 {
+    let i = n.len()
+    while i > 0 && n[i - 1] != '/' { i -= 1 }
+    i
+}
+
+/// The rows of `t` from `from` on whose own name holds every word.
+fn sift(t: bfe.folder.Folder, from: u64, words: Vec<Vec<u8>>, mut out: Vec<u64>) {
+    for i in from..t.rows.len() {
+        let n = t.bytes(i)
+        if out.len() < MOST && matches(n[leaf_at(n)..n.len()], words) { out.push(i) }
+    }
+}
+
+fn answer(t: bfe.folder.Folder, hits: Vec<u64>, words: Vec<Vec<u8>>) -> bfe.folder.Folder {
+    let out = bfe.folder.empty(t.path)
+    // Names that begin with the first word come first.
+    for first in [true, false] {
+        for i in hits {
+            let n = t.bytes(i)
+            let a = leaf_at(n)
+            let begins = words.len() > 0 && n.len() - a >= words[0].len() && bfe.folder.holds(n[a..a + words[0].len()], words[0])
+            if begins == first { out.add(t.name(i), t.rows[i].flags, t.rows[i].size, t.rows[i].time) }
+        }
+    }
+    out
+}
+
+fn words_of(q: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for w in q.split(" ") {
+        if !w.is_empty() { out.push(bfe.text.folded(w)) }
+    }
+    out
+}
+
+fn relative(root: str, path: str) -> str { path[root.len() + 1..path.len()].clone() }
+
+fn gather(b: Bus, pane: u64, gen: u64, path: str, s: Setup, mut tree: Tree) needs { bfe.work.Os, std.tasks.Tasks } {
+    if path == "recent:" { return recent(b, pane, gen, s) }
+    if path.starts_with("same:") { return bfe.tools.duplicates(b, pane, gen, path[5..path.len()].clone()) }
+    if !path.starts_with("find:") { return }
+    let bar = (try path.find("|")).ok() ?? path.len()
+    let root = path[5..bar].clone()
+    let q = path[std.num.min(bar + 1, path.len())..path.len()].clone()
+    find(b, pane, gen, root, q, s, mut tree)
+}
+
+/// Walks `root` in batches, reporting matches as they turn up.
+fn find(b: Bus, pane: u64, gen: u64, root: str, q: str, s: Setup, mut tree: Tree) needs { bfe.work.Os, std.tasks.Tasks } {
+    let words = words_of(q)
+    let hits: Vec<u64> = []
+    let now = std.sys.Clock.now()
+    if tree.root != root || now - tree.at > FRESH {
+        tree.root = ""
+        tree.folder = bfe.folder.empty(root)
+        let level: Vec<str> = [root.clone()]
+        let told = now
+        while level.len() > 0 {
+            if b.find_now.load(.Acquire) != gen { return }
+            let from = level.len() - std.num.min(64, level.len())
+            let part: Vec<str> = [level[i].clone() for i in from..level.len()]
+            level.truncate(from)
+            let seen = tree.folder.rows.len()
+            for f in std.tasks.par_map_dynamic(part, 1, { p => whole(p) }) { absorb(root, f, mut tree.folder, mut level) }
+            sift(tree.folder, seen, words, mut hits)
+            if std.sys.Clock.now() - told > 300000000 {
+                told = std.sys.Clock.now()
+                tell(b, Done.Listed { pane, gen, ok: true, more: true, folder: answer(tree.folder, hits, words), picked: [] })
+            }
+        }
+        tree.root = root.clone()
+        tree.at = std.sys.Clock.now()
+    } else {
+        sift(tree.folder, 0, words, mut hits)
+    }
+    let out = answer(tree.folder, hits, words)
+    inside(s, root, q, mut out)
+    tell(b, Done.Listed { pane, gen, ok: true, more: false, folder: out, picked: [] })
+}
+
+fn absorb(root: str, f: bfe.folder.Folder, mut out: bfe.folder.Folder, mut level: Vec<str>) {
+    let lead = if f.path == root { "" } else { "${relative(root, f.path)}/" }
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        if r.is_dir() && (r.flags & bfe.folder.LINK) == 0 { level.push(f.full(i)) }
+        out.add("$lead${f.name(i)}", r.flags, r.size, r.time)
+    }
+}
+
+/// Adds files whose text holds the words, for folders the person has made searchable.
+fn inside(s: Setup, root: str, q: str, mut out: bfe.folder.Folder) needs { bfe.work.Os, std.tasks.Tasks } {
+    if q.len() < 2 { return }
+    let dir = "${s.home}/index"
+    let st = bfe.db.load(dir)
+    let known = false
+    for r in st.roots {
+        if bfe.db.covers(r, root) { known = true }
+    }
+    if !known { return }
+    let have: Set<str> = Set.new()
+    for i in 0..out.rows.len() { have.insert(out.name(i)) }
+    let x = bfe.db.Index.open(dir)
+    let p = x.search(bfe.query.parse(q), 500, std.sys.Clock.wall().ns)
+    for f in p.top {
+        let i = x.item(f)
+        if i.path.len() > root.len() && bfe.db.covers(root, i.path) {
+            let n = relative(root, i.path)
+            if !have.contains(n) { out.add(n, bfe.folder.INSIDE, i.size, i.time) }
+        }
+    }
+    bfe.db.Index.close(move x)
+}
+
+const DAYS: i64 = 14
+
+/// What was saved or downloaded lately in the everyday folders, newest first.
+fn recent(b: Bus, pane: u64, gen: u64, s: Setup) needs { bfe.work.Os, std.tasks.Tasks } {
+    let since = std.sys.Clock.wall().ns - DAYS * 86400000000000
+    let out = bfe.folder.empty("")
+    for e in bfe.db.walk(s.recent, false) {
+        if e.time >= since { out.add(e.path, 0, e.size, e.time) }
+    }
+    tell(b, Done.Listed { pane, gen, ok: true, more: false, folder: out, picked: [] })
+}
+
+/// The start of a text file for the preview, or a few facts.
+fn look(b: Bus, path: str, dir: bool) needs { bfe.work.Os } {
+    let text = ""
+    let note = ""
+    if dir {
+        let f = whole(path)
+        let d: u64 = 0
+        for r in f.rows {
+            if r.is_dir() { d += 1 }
+        }
+        note = "${bfe.format.count(d, "folder")}, ${bfe.format.count(f.rows.len() - d, "file")}"
+    } else {
+        let k = bfe.format.kind(path, false)
+        if (k is .Text | .Code | .Other | .Sheet) && !bfe.shard.secret(path) { text = start(path) }
+        if k is .Word | .Slides { text = words_in(path) }
+    }
+    tell(b, Done.Looked { path: path.clone(), text, note })
+}
+
+fn words_in(path: str) -> str needs { std.sys.Fs } {
+    let .Some(d) = (try std.sys.Fs.read(path)).ok() else { return "" }
+    let v = bfe.office.read(d)
+    std.text.from_utf8_lossy(v.view_of()[0..std.num.min(v.len(), 6000)])
+}
+
+fn read_start(path: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(most)
+    let _ = std.sys.Fs.read_at(fd, 0, most, mut buf)?
+    buf
+}
+
+fn start(path: str) -> str needs { std.sys.Fs } {
+    let .Some(d) = (try read_start(path, 6000)).ok() else { return "" }
+    let v = d.view_of()
+    if v.len() >= 2 && ((v[0] == 0xFF && v[1] == 0xFE) || (v[0] == 0xFE && v[1] == 0xFF)) { return std.text.from_utf8_lossy(bfe.text.from_utf16(v, v[0] == 0xFE)) }
+    for x in v {
+        if x == 0 { return "" }
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+/// Copies or moves directly when nothing is in the way. Returns false to leave it to Windows.
+fn direct(b: Bus, kind: i32, paths: Vec<str>, dest: str) -> bool needs { bfe.work.Os, std.tasks.Tasks } {
+    if kind == bfe.win.RECYCLE || !bfe.copy.clear(paths, dest) { return false }
+    let made: Vec<str> = ["$dest/${bfe.format.leaf(p)}" for p in paths]
+    let n = bfe.format.count(paths.len(), "item")
+    if kind == bfe.win.MOVE {
+        for p in paths {
+            if p.len() < 2 || dest.len() < 2 || p[0..2] != dest[0..2] || p.starts_with("//") { return false }
+        }
+        let (_, bad): (u64, str) = renamed(paths, made)
+        // Windows can explain, or ask for permission, better than an error could.
+        if !bad.is_empty() { return false }
+        tell(b, Done.Finished { text: "Moved $n", bad: false, undo: Undo { label: "move", from: made.clone(), to: paths.clone(), made: false, dirs: [] }, show: made[0].clone() })
+        return true
+    }
+    let .Some(p) = bfe.copy.plan(paths, dest) else { return false }
+    b.halt.store(0, .Release)
+    b.moved.store(0, .Release)
+    b.total.store(p.bytes + p.files.len(), .Release)
+    let bad = bfe.copy.run(b, p)
+    b.total.store(0, .Release)
+    let there: Vec<str> = []
+    for m in made { if std.sys.Fs.exists(m) ?? false { there.push(m.clone()) } }
+    let undo = if there.len() > 0 { Undo { label: "copy", from: there, to: [], made: true, dirs: [] } } else { no_undo() }
+    tell(b, Done.Finished { text: if bad.is_empty() { "Copied $n" } else { "$bad. Some files were not copied." }, bad: !bad.is_empty(), undo, show: made[0].clone() })
+    true
+}
+
+fn transfer(b: Bus, kind: i32, paths: Vec<str>, dest: str) needs { bfe.work.Os, std.tasks.Tasks } {
+    if direct(b, kind, paths, dest) { return }
+    let m = bfe.win.transfer(kind, paths, dest)
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for p in m.pairs {
+        from.push(p.1.clone())
+        to.push(p.0.clone())
+    }
+    let verb = if kind == bfe.win.COPY { "Copied" } else if kind == bfe.win.MOVE { "Moved" } else { "Moved to the Recycle Bin:" }
+    let n = bfe.format.count(from.len(), "item")
+    let text = if m.code < 0 { bfe.win.wrong(m.code) } else if from.len() == 0 { "Nothing was changed" } else if m.code == 1 { "$verb $n, the rest was stopped" } else { "$verb $n" }
+    let show = if kind == bfe.win.RECYCLE || from.len() == 0 { "" } else { from[0].clone() }
+    let undo = if from.len() == 0 { no_undo() } else { Undo { label: if kind == bfe.win.COPY { "copy" } else if kind == bfe.win.MOVE { "move" } else { "delete" }, from, to, made: kind == bfe.win.COPY, dirs: [] } }
+    tell(b, Done.Finished { text, bad: m.code < 0, undo, show })
+}
+
+fn place(b: Bus, from: Vec<str>, to: Vec<str>, label: str, undoing: bool, dirs: Vec<str>) needs { bfe.work.Os } {
+    let made: Vec<str> = []
+    for t in to {
+        let d = bfe.format.parent(t)
+        if bfe.win.Host.make_folder(d) == 0 { made.push(d) } else { let _ = try std.sys.Fs.make_dir_all("$d/") }
+    }
+    let (n, bad): (u64, str) = if from.len() > 0 && from[0].contains("/$$Recycle.Bin/") { restored(from, to) } else { renamed(from, to) }
+    for d in dirs { let _ = bfe.win.Host.drop_folder(d) }
+    let text = if undoing { "Undone" } else { "$label: ${bfe.format.count(n, "item")}" }
+    let undo = if undoing || n == 0 { no_undo() } else { Undo { label: label.clone(), from: to.clone(), to: from.clone(), made: false, dirs: made } }
+    tell(b, Done.Finished { text: if bad.is_empty() { text } else { bad.clone() }, bad: !bad.is_empty(), undo, show: if to.len() > 0 { to[0].clone() } else { "" } })
+}
+
+/// Brings files back out of the Recycle Bin, with the small record Windows keeps beside each.
+fn restored(from: Vec<str>, to: Vec<str>) -> (u64, str) needs { bfe.work.Os } {
+    let m = bfe.win.transfer(bfe.win.PLACE, from, bfe.win.lines(to))
+    for f in from {
+        let n = bfe.format.leaf(f)
+        if n.starts_with("$$R") && !(std.sys.Fs.exists(f) ?? true) { let _ = try std.sys.Fs.remove("${bfe.format.parent(f)}/$$I${n[2..n.len()]}") }
+    }
+    (m.pairs.len(), if m.code < 0 { bfe.win.wrong(m.code) } else { "" })
+}
+
+/// Renames in two steps, through names nobody uses, so that "a to b, b to a" works. If any step
+/// fails, everything done so far is put back.
+pub fn renamed(from: Vec<str>, to: Vec<str>) -> (u64, str) needs { bfe.work.Os } {
+    let mid: Vec<str> = []
+    let stamp = std.sys.Clock.now()
+    let one = from.len() == 1
+    for i in 0..from.len() { mid.push(if one { from[i].clone() } else { "${bfe.format.parent(from[i])}/.bfe-$stamp-$i" }) }
+    if !one {
+        for i in 0..from.len() {
+            let c = bfe.win.Host.rename(from[i], mid[i])
+            if c != 0 {
+                for k in 0..i { let _ = bfe.win.Host.rename(mid[k], from[k]) }
+                return (0, "${bfe.format.leaf(from[i])}: ${bfe.win.wrong(c)}. Nothing was changed.")
+            }
+        }
+    }
+    for i in 0..from.len() {
+        let c = bfe.win.Host.rename(mid[i], to[i])
+        if c != 0 {
+            for k in 0..i { let _ = bfe.win.Host.rename(to[k], mid[k]) }
+            if !one { for k in 0..from.len() { let _ = bfe.win.Host.rename(mid[k], from[k]) } }
+            return (0, "${bfe.format.leaf(to[i])}: ${bfe.win.wrong(c)}. Nothing was changed.")
+        }
+    }
+    (from.len(), "")
+}

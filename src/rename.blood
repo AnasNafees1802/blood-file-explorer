@@ -1,0 +1,104 @@
+/// Renaming many files at once from one short pattern.
+namespace bfe.rename
+
+/// `*` stands for the old name and `###` for a counted number with that many digits; the
+/// extension always stays. `old > new` replaces words inside each name instead.
+pub fn plan(names: Vec<str>, pattern: str) -> Vec<str> {
+    let p = pattern.trim()
+    let out: Vec<str> = []
+    let swap = p.split(">")
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if p.is_empty() {
+            out.push(name)
+        } else if swap.len() == 2 {
+            let from = swap[0].trim()
+            out.push(if from.is_empty() { name } else { swapped(name, from, swap[1].trim()) })
+        } else {
+            let e = bfe.format.ext(name)
+            let made = filled(p, bfe.format.stem(name), i + 1)
+            // Without a number or the old name, every file would get the same one.
+            let numbered = if names.len() > 1 && !p.contains("#") && !p.contains("*") { "$made ${i + 1}" } else { made }
+            out.push(if e.is_empty() { numbered } else { "$numbered${name[name.len() - e.len() - 1..name.len()]}" })
+        }
+    }
+    out
+}
+
+/// Replaces `from` wherever it appears, ignoring case.
+fn swapped(name: str, from: str, to: str) -> str {
+    let low = bfe.text.folded(from)
+    let b = std.bytes.of_str(name)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if i + low.len() <= b.len() && bfe.folder.holds(b.view_of()[i..i + low.len()], low) {
+            for c in std.bytes.of_str(to) { out.push(c) }
+            i += low.len()
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn filled(p: str, old: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '#' {
+            let from = i
+            while i < p.len() && p.byte(i) == '#' { i += 1 }
+            let s = "$n"
+            for _ in s.len()..std.num.max(s.len(), i - from) { out.push("0") }
+            out.push(s)
+        } else {
+            let from = i
+            while i < p.len() && p.byte(i) != '#' { i += 1 }
+            let part = p[from..i].clone()
+            out.push(part.replace("*", old))
+        }
+    }
+    out
+}
+
+pub fn allowed(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    for b in std.bytes.of_str(name) {
+        if b < 32 || b == '<' || b == '>' || b == ':' || b == '"' || b == '/' || b == '\\' || b == '|' || b == '?' || b == '*' { return false }
+    }
+    true
+}
+
+/// Why this plan cannot be carried out, or nothing when it can. `others` are names in the folder
+/// that are not being renamed.
+pub fn problem(from: Vec<str>, to: Vec<str>, others: Set<str>) -> str {
+    let seen: Set<str> = Set.new()
+    for i in 0..to.len() {
+        if !allowed(to[i]) { return "\"${to[i]}\" is not an allowed name" }
+        let low = std.text.from_utf8_lossy(bfe.text.folded(to[i]))
+        if others.contains(low) { return "\"${to[i]}\" already exists" }
+        if !seen.insert(low) { return "Two files would be called \"${to[i]}\"" }
+    }
+    ""
+}
+
+test "patterns" {
+    let n: Vec<str> = ["IMG_1.JPG", "scan.pdf"]
+    assert plan(n, "Trip ##") == ["Trip 01.JPG", "Trip 02.pdf"]
+    assert plan(n, "old *") == ["old IMG_1.JPG", "old scan.pdf"]
+    assert plan(n, "img_ > photo ") == ["photo1.JPG", "scan.pdf"]
+    assert plan(n, "Bill") == ["Bill 1.JPG", "Bill 2.pdf"]
+    assert plan(["a"], "b") == ["b"]
+}
+
+test "a plan that would lose a file is refused" {
+    let none: Set<str> = Set.new()
+    let taken: Set<str> = Set.new()
+    taken.insert("c.txt")
+    assert problem(["a", "b"], ["x", "X"], none) != ""
+    assert problem(["a"], ["C.txt"], taken) != ""
+    assert problem(["a"], ["a/b"], none) != "" && problem(["a"], [""], none) != ""
+    assert problem(["a", "b"], ["b", "a"], none) == ""
+}

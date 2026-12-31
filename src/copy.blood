@@ -1,0 +1,104 @@
+/// Copying and moving without Windows' own slow copier. Used only when nothing at the destination
+/// has the same name; any clash goes to Windows, which asks the person what to do.
+namespace bfe.copy
+
+struct File { from: str, to: str, size: u64 }
+
+pub struct Plan { pub folders: Vec<str>, pub files: Vec<File>, pub bytes: u64 }
+
+/// How many small files to copy together. Most of the time goes on waiting for the virus scanner,
+/// so this is more than most computers have cores.
+const TOGETHER: u64 = 16
+
+/// Bigger files are copied one at a time: one already keeps a disk busy.
+const BIG: u64 = 8388608
+
+/// Whether every item can simply be put in `dest`.
+pub fn clear(paths: Vec<str>, dest: str) -> bool needs { bfe.win.Find } {
+    let f = bfe.folder.empty(dest)
+    if !bfe.win.read(dest, mut f) { return false }
+    let have: Set<str> = Set.new()
+    for i in 0..f.rows.len() { have.insert(std.text.from_utf8_lossy(bfe.text.folded(f.bytes(i)))) }
+    for p in paths {
+        // Also refuses two items with one name, and a folder going into itself.
+        if !have.insert(std.text.from_utf8_lossy(bfe.text.folded(bfe.format.leaf(p)))) || bfe.db.covers(p, dest) { return false }
+    }
+    true
+}
+
+/// Lists all there is to copy, or nothing when something needs Windows' own care: a link, or a
+/// file that is only online.
+pub fn plan(paths: Vec<str>, dest: str) -> Option<Plan> needs { bfe.win.Find } {
+    let out = Plan { folders: [], files: [], bytes: 0 }
+    let left: Vec<(str, str)> = []
+    let by: Map<str, Vec<str>> = Map.new()
+    for p in paths { by.push_entry(bfe.format.parent(p), p.clone()) }
+    for d in by.keys_view() {
+        let f = bfe.folder.empty(d)
+        if !bfe.win.read(d, mut f) { return .None }
+        let want: Set<str> = Set.new()
+        for p in by.lookup(d) ?? [] { want.insert(bfe.format.leaf(p)) }
+        let found: u64 = 0
+        for i in 0..f.rows.len() {
+            if !want.contains(f.name(i)) { continue }
+            found += 1
+            if !take(f, i, dest, mut out, mut left) { return .None }
+        }
+        if found != want.len() { return .None }
+    }
+    while (try left.pop()).ok() is .Some(x) {
+        let f = bfe.folder.empty(x.0)
+        if !bfe.win.read(x.0, mut f) { return .None }
+        for i in 0..f.rows.len() {
+            if !take(f, i, x.1, mut out, mut left) { return .None }
+        }
+    }
+    .Some(out)
+}
+
+fn take(f: bfe.folder.Folder, i: u64, dest: str, mut out: Plan, mut left: Vec<(str, str)>) -> bool {
+    let r = f.rows[i]
+    if (r.flags & (bfe.folder.LINK | bfe.folder.ONLINE)) != 0 { return false }
+    let to = "$dest/${f.name(i)}"
+    if r.is_dir() {
+        out.folders.push(to.clone())
+        left.push((f.full(i), to))
+    } else {
+        out.files.push(File { from: f.full(i), to, size: r.size })
+        out.bytes += r.size
+    }
+    true
+}
+
+/// Carries out a plan. Returns what went wrong, or nothing.
+pub fn run(b: bfe.work.Bus, p: Plan) -> str needs { bfe.win.Host, std.tasks.Tasks } {
+    for d in p.folders {
+        let c = bfe.win.Host.make_folder(d)
+        if c != 0 { return "${bfe.format.leaf(d)}: ${bfe.win.wrong(c)}" }
+    }
+    let small: Vec<u64> = []
+    let big: Vec<u64> = []
+    for i in 0..p.files.len() {
+        if p.files[i].size < BIG { small.push(i) } else { big.push(i) }
+    }
+    let codes = std.tasks.par_map_dynamic(small, TOGETHER, { i => one(b, p.files[i]) })
+    for k in 0..codes.len() {
+        if codes[k] != 0 && codes[k] != STOPPED { return "${bfe.format.leaf(p.files[small[k]].from)}: ${bfe.win.wrong(codes[k])}" }
+    }
+    for i in big {
+        let c = one(b, p.files[i])
+        if c != 0 && c != STOPPED { return "${bfe.format.leaf(p.files[i].from)}: ${bfe.win.wrong(c)}" }
+    }
+    if b.halt.load(.Acquire) != 0 { "Stopped" } else { "" }
+}
+
+const STOPPED: i32 = -1
+
+fn one(b: bfe.work.Bus, f: File) -> i32 needs { bfe.win.Host } {
+    if b.halt.load(.Acquire) != 0 { return STOPPED }
+    let c = bfe.win.Host.copy(f.from, f.to)
+    let _ = b.moved.fetch_add(f.size + 1, .AcqRel)
+    // One failure stops the rest rather than leaving many holes.
+    if c != 0 { b.halt.store(1, .Release) }
+    c
+}

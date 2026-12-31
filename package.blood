@@ -1,0 +1,4 @@
+Package {
+    name: "bfe",
+    ffi: Ffi { symbols: ["FindFirstFileExW", "FindNextFileW", "FindClose", "host_*"] },
+}

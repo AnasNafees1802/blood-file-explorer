@@ -1,0 +1,324 @@
+/// The everyday jobs people upload private files to websites for, done here instead.
+namespace bfe.tools
+
+pub fn run(b: bfe.work.Bus, tool: bfe.work.Tool, paths: Vec<str>, text: str, dir: str, s: bfe.work.Setup) needs { bfe.work.Os, std.tasks.Tasks } {
+    match tool {
+        .Fit => fit_all(b, paths, bfe.format.bytes_of(text) ?? 51200),
+        .Jpeg => convert(b, paths, false),
+        .Png => convert(b, paths, true),
+        .Pictures => pictures(b, paths, dir),
+        .Join => join(b, paths, dir),
+        .Zip => zip(b, paths, dir),
+        .Unzip => unzip(b, paths),
+        .Checksum => checksum(b, paths),
+        .Index => index(b, dir, s),
+    }
+}
+
+/// A name in `dir` that nothing uses yet: "Trip.pdf", then "Trip (2).pdf". Nothing is overwritten.
+pub fn unused(dir: str, stem: str, ext: str) -> str needs { std.sys.Fs } {
+    let p = "$dir/$stem$ext"
+    let n: u64 = 2
+    while std.sys.Fs.exists(p) ?? false {
+        p = "$dir/$stem ($n)$ext"
+        n += 1
+    }
+    p
+}
+
+fn save(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(path, bytes)).is_ok() }
+
+/// The best-looking JPEG of the picture that is at most `limit` bytes: full size first, and only
+/// smaller when the quality would drop too far.
+pub fn fit(path: str, limit: u64) -> bfe.win.Picture needs { bfe.win.Host } {
+    let first = bfe.win.encode(path, 0, false, 92)
+    if first.bytes.len() <= limit { return first }
+    let most = std.num.max(first.w, first.h)
+    let best = bfe.win.Picture { w: 0, h: 0, bytes: [] }
+    while most >= 32 {
+        let low: u64 = if most > 160 { 58 } else { 20 }
+        let p = bfe.win.encode(path, most, false, low)
+        if p.bytes.len() > 0 && p.bytes.len() <= limit {
+            best = p
+            let high: u64 = 92
+            while low < high {
+                let q = (low + high + 1) / 2
+                let t = bfe.win.encode(path, most, false, q)
+                if t.bytes.len() > 0 && t.bytes.len() <= limit {
+                    low = q
+                    best = t
+                } else {
+                    high = q - 1
+                }
+            }
+            return best
+        }
+        // The size of a JPEG follows its area, so jump close to the answer and then step.
+        let over = p.bytes.len() / std.num.max(1, limit)
+        most = if over >= 4 { most / 2 } else { most * 85 / 100 }
+    }
+    best
+}
+
+fn fit_all(b: bfe.work.Bus, paths: Vec<str>, limit: u64) needs { bfe.work.Os } {
+    let done: u64 = 0
+    let last = ""
+    let note = ""
+    for p in paths {
+        let r = fit(p, limit)
+        if r.bytes.len() > 0 {
+            let out = unused(bfe.format.parent(p), "${bfe.format.stem(bfe.format.leaf(p))} - ${bfe.format.size(limit)}", ".jpg")
+            if save(out, r.bytes) {
+                done += 1
+                last = out
+                note = "${bfe.format.size(r.bytes.len())}, ${r.w} x ${r.h}"
+            }
+        }
+    }
+    if done == 0 { return bfe.work.finish(b, "That picture could not be made so small", true, "") }
+    bfe.work.finish(b, if done == 1 { "Saved ${bfe.format.leaf(last)} ($note)" } else { "Saved ${bfe.format.count(done, "picture")}, each under ${bfe.format.size(limit)}" }, false, last)
+}
+
+fn convert(b: bfe.work.Bus, paths: Vec<str>, png: bool) needs { bfe.work.Os } {
+    let done: u64 = 0
+    let last = ""
+    for p in paths {
+        let r = bfe.win.encode(p, 0, png, 92)
+        if r.bytes.len() > 0 {
+            let out = unused(bfe.format.parent(p), bfe.format.stem(bfe.format.leaf(p)), if png { ".png" } else { ".jpg" })
+            if save(out, r.bytes) {
+                done += 1
+                last = out
+            }
+        }
+    }
+    let bad = done < paths.len()
+    bfe.work.finish(b, if bad { "Converted $done of ${bfe.format.count(paths.len(), "picture")}" } else { "Converted ${bfe.format.count(done, "picture")}" }, bad, last)
+}
+
+fn pictures(b: bfe.work.Bus, paths: Vec<str>, dir: str) needs { bfe.work.Os } {
+    let pages: Vec<bfe.pdf.Page> = []
+    for p in paths {
+        // 2200 pixels along A4's long side prints sharply and keeps the file small.
+        let r = bfe.win.encode(p, 2200, false, 85)
+        if r.bytes.len() == 0 { return bfe.work.finish(b, "${bfe.format.leaf(p)} could not be read", true, "") }
+        pages.push(bfe.pdf.Page { w: r.w, h: r.h, jpeg: r.bytes })
+    }
+    let out = unused(dir, bfe.format.stem(bfe.format.leaf(paths[0])), ".pdf")
+    let made = bfe.pdf.from_pictures(pages)
+    if save(out, std.bytes.Bytes.into_vec(move made)) { bfe.work.finish(b, "Made ${bfe.format.leaf(out)}, ${bfe.format.count(pages.len(), "page")}", false, out) } else { bfe.work.finish(b, "The PDF could not be saved", true, "") }
+}
+
+fn join(b: bfe.work.Bus, paths: Vec<str>, dir: str) needs { bfe.work.Os } {
+    let files: Vec<Vec<u8>> = []
+    let titles: Vec<str> = []
+    for p in paths {
+        files.push((try std.sys.Fs.read(p)).ok() ?? [])
+        titles.push(bfe.format.leaf(p))
+    }
+    let j = bfe.pdf.join(files, titles)
+    let bad = j.bad.clone()
+    let pages = j.pages
+    if !bad.is_empty() { return bfe.work.finish(b, bad, true, "") }
+    let out = unused(dir, "${bfe.format.stem(titles[0])} joined", ".pdf")
+    if save(out, std.bytes.Bytes.into_vec(move j.bytes)) { bfe.work.finish(b, "Joined ${paths.len()} PDFs, ${bfe.format.count(pages, "page")}", false, out) } else { bfe.work.finish(b, "The PDF could not be saved", true, "") }
+}
+
+/// Slashes stay forward, because a backslash before a closing quote would escape it.
+fn quoted(s: str) -> str { "\"$s\"" }
+
+/// Windows has its own zip program; giving it the names in a file avoids any length limit.
+fn zip(b: bfe.work.Bus, paths: Vec<str>, dir: str) needs { bfe.work.Os } {
+    let n = bfe.format.leaf(paths[0])
+    let out = unused(dir, if paths.len() == 1 { bfe.format.stem(n) } else { bfe.format.leaf(dir).replace(":", "") }, ".zip")
+    let line = "tar.exe -a -c -f ${quoted(out)}"
+    for p in paths { line.push(" -C ${quoted("${bfe.format.parent(p)}/")} ${quoted("./${bfe.format.leaf(p)}")}") }
+    if line.len() > 30000 { return bfe.work.finish(b, "Too many files to zip one by one. Zip their folder instead.", true, "") }
+    let c = bfe.win.Host.command(0, line, dir)
+    if c == 0 { bfe.work.finish(b, "Made ${bfe.format.leaf(out)}", false, out) } else {
+        let _ = try std.sys.Fs.remove(out)
+        bfe.work.finish(b, "The zip could not be made", true, "")
+    }
+}
+
+fn unzip(b: bfe.work.Bus, paths: Vec<str>) needs { bfe.work.Os } {
+    let last = ""
+    for p in paths {
+        let out = unused(bfe.format.parent(p), bfe.format.stem(bfe.format.leaf(p)), "")
+        if (try std.sys.Fs.make_dir_all(out)).is_err() { return bfe.work.finish(b, "No folder could be made here", true, "") }
+        let c = bfe.win.Host.command(0, "tar.exe -x -f ${quoted(p)}", out)
+        if c != 0 { return bfe.work.finish(b, "${bfe.format.leaf(p)} is damaged, or needs a password", true, out) }
+        last = out
+    }
+    bfe.work.finish(b, "Unpacked into ${bfe.format.leaf(last)}", false, last)
+}
+
+fn hex(d: [u8]) -> str {
+    let out = ""
+    for x in d {
+        for n in [(x >> 4).to_u64(), (x & 15).to_u64()] { out.push("0123456789abcdef"[n..n + 1]) }
+    }
+    out
+}
+
+fn sha(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let at: u64 = 0
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1048576, mut buf)?
+        if n == 0 { break }
+        h.update(buf)
+        at += n
+    }
+    hex(h.finish())
+}
+
+fn checksum(b: bfe.work.Bus, paths: Vec<str>) needs { bfe.work.Os } {
+    let out = ""
+    for p in paths {
+        let .Some(x) = (try sha(p)).ok() else { return bfe.work.finish(b, "${bfe.format.leaf(p)} could not be read", true, "") }
+        out.push(if paths.len() == 1 { x } else { "$x  ${bfe.format.leaf(p)}\n" })
+    }
+    let _ = bfe.win.Host.clip_set(0, out)
+    bfe.work.finish(b, if paths.len() == 1 { "SHA-256 copied: ${out[0..16]}..." } else { "${paths.len()} SHA-256 sums copied" }, false, "")
+}
+
+/// Makes the words inside a folder's files searchable from now on.
+fn index(b: bfe.work.Bus, dir: str, s: bfe.work.Setup) needs { bfe.work.Os, std.tasks.Tasks } {
+    let at = "${s.home}/index"
+    let _ = try std.sys.Fs.make_dir_all(at)
+    let st = bfe.db.load(at)
+    let kept: Vec<str> = []
+    let new = true
+    for r in st.roots {
+        if bfe.db.covers(r, dir) { new = false }
+        if !bfe.db.covers(dir, r) || !new { kept.push(r.clone()) }
+    }
+    if new { kept.push(dir.clone()) }
+    st.roots = kept
+    if (try bfe.db.update(at, move st)).ok() is .Some(r) { bfe.work.finish(b, "You can now search the words inside ${bfe.format.count(r.files, "file")}", r.failed > 0, "") } else { bfe.work.finish(b, "The search index could not be saved", true, "") }
+}
+
+const HEAD: u64 = 65536
+
+/// A fingerprint of a file's first `most` bytes, or of all of it when `most` is 0.
+fn print_of(path: str, most: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.hash.Blake3.new()
+    let step = if most > 0 { most } else { 1048576 }
+    let buf = std.bytes.Bytes.with_capacity(step)
+    let at: u64 = 0
+    // A read may return less than was asked for, so only the end of the file or `most` ends this.
+    while most == 0 || at < most {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, if most > 0 { most - at } else { step }, mut buf)?
+        if n == 0 { break }
+        h.update(buf)
+        at += n
+    }
+    hex(h.finish())
+}
+
+@derive(Copy)
+struct Same { size: u64, i: u64 }
+
+/// Splits groups of files by a fingerprint, keeping only files that still have company.
+fn split(files: Vec<bfe.shard.Entry>, groups: Vec<Vec<u64>>, most: u64) -> Vec<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let all: Vec<u64> = []
+    for g in groups {
+        for i in g { all.push(i) }
+    }
+    let prints = std.tasks.par_map_dynamic(all, 4, { i => (try print_of(files[i].path, most)).ok() ?? "" })
+    let out: Vec<Vec<u64>> = []
+    let k: u64 = 0
+    for g in groups {
+        let by: Map<str, Vec<u64>> = Map.new()
+        for i in g {
+            if !prints[k].is_empty() { by.push_entry(prints[k].clone(), i) }
+            k += 1
+        }
+        for x in by.keys_view() {
+            if by.lookup(x) is .Some(v) { if v.len() > 1 { out.push(v) } }
+        }
+    }
+    out
+}
+
+pub fn same_groups(files: Vec<bfe.shard.Entry>) -> Vec<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let order: Vec<Same> = []
+    for i in 0..files.len() {
+        if files[i].size > 0 && !files[i].online { order.push(Same { size: files[i].size, i }) }
+    }
+    order.sort_by { a, b => b.size.cmp(a.size) }
+    let groups: Vec<Vec<u64>> = []
+    let from: u64 = 0
+    for k in 1..order.len() + 1 {
+        if k == order.len() || order[k].size != order[from].size {
+            if k - from > 1 { groups.push([order[i].i for i in from..k]) }
+            from = k
+        }
+    }
+    let near = split(files, groups, HEAD)
+    let small: Vec<Vec<u64>> = []
+    let big: Vec<Vec<u64>> = []
+    for g in move near {
+        if files[g[0]].size <= HEAD { small.push(move g) } else { big.push(move g) }
+    }
+    let out = split(files, big, 0)
+    out.append_move(move small)
+    out
+}
+
+/// Lists files that are byte-for-byte the same, biggest first. The oldest of each group, or the
+/// one with the shorter path, is kept; the others come already selected.
+pub fn duplicates(b: bfe.work.Bus, pane: u64, gen: u64, root: str) needs { bfe.work.Os, std.tasks.Tasks } {
+    let files = bfe.db.walk([root.clone()], false)
+    let out = bfe.folder.empty(root)
+    let picked: Vec<u64> = []
+    let n: u32 = 1
+    for g in same_groups(files) {
+        let v = g.clone()
+        v.sort_by { x, y => {
+            let c = files[x].time.cmp(files[y].time)
+            if c is .Equal { files[x].path.len().cmp(files[y].path.len()) } else { c }
+        } }
+        for k in 0..v.len() {
+            let e = v[k]
+            if k > 0 { picked.push(out.rows.len()) }
+            out.add(files[e].path[root.len() + 1..files[e].path.len()].clone(), n * bfe.folder.GROUP, files[e].size, files[e].time)
+        }
+        n = n % 1000000 + 1
+    }
+    let _ = b.done.send(bfe.work.Done.Listed { pane, gen, ok: true, more: false, folder: out, picked }).is_ok()
+    bfe.win.Host.wake()
+}
+
+/// Where each loose file in a messy folder belongs.
+pub fn tidy(f: bfe.folder.Folder) -> (Vec<str>, Vec<str>) {
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for i in 0..f.rows.len() {
+        if f.rows[i].is_dir() || (f.rows[i].flags & bfe.folder.HIDDEN) != 0 { continue }
+        let n = f.name(i)
+        let home = match bfe.format.kind(n, false) {
+            .Image => "Pictures",
+            .Video => "Videos",
+            .Audio => "Music",
+            .Pdf => "PDFs",
+            .Word | .Sheet | .Slides | .Text => "Documents",
+            .Archive => "Archives",
+            .App => "Programs",
+            .Code => "Code",
+            _ => "",
+        }
+        if home.is_empty() { continue }
+        from.push(f.full(i))
+        to.push("${f.path}/$home/$n")
+    }
+    (from, to)
+}
