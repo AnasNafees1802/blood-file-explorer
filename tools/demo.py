@@ -50,7 +50,7 @@ logo = Image.open(os.path.join(DOCS, "logo.png")).resize((84, 84), Image.LANCZOS
 d.text((56, 160), "Blood File Explorer", font=font(52, True), fill="white")
 d.text((58, 236), "Fast file manager for Windows.", font=font(26), fill=(240, 205, 208))
 d.text((58, 272), "Photos, PDFs and undo built in.", font=font(26), fill=(240, 205, 208))
-d.text((58, 330), "1.3 MB  ·  one file  ·  written in Blood", font=font(21, True), fill=(255, 96, 108))
+d.text((58, 330), "1.4 MB  ·  one file  ·  written in Blood", font=font(21, True), fill=(255, 96, 108))
 s = Image.open(os.path.join(DOCS, "folder.png")).convert("RGB"); s = s.resize((800, s.height * 800 // s.width), Image.LANCZOS)
 d.rectangle((638, 49, 1440, 600), outline=(200, 40, 56), width=2); b.paste(s, (640, 51)); b.save(os.path.join(DOCS, "banner.png"))
 shutil.rmtree(temp, ignore_errors=True)

@@ -11,7 +11,7 @@ here="$(cd "$(dirname "$0")" && pwd)"; out="$(realpath -m "${1:-$here/Blood File
 cache=~/.cache/blood-file-explorer; mkdir -p "$cache/obj" "$cache/lib"
 kits="/mnt/c/Program Files (x86)/Windows Kits/10"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
-libs="kernel32 synchronization bcrypt ws2_32 user32 gdi32 dwmapi ole32 oleaut32 uuid shell32 shlwapi rstrtmgr windowscodecs advapi32 legacy_stdio_definitions msvcrt ucrt vcruntime"
+libs="kernel32 synchronization bcrypt ws2_32 user32 gdi32 dwmapi ole32 oleaut32 uuid shell32 shlwapi rstrtmgr windowscodecs advapi32 legacy_stdio_definitions libcmt libvcruntime ucrt"
 
 # One local copy of the SDK's headers, in lower case because Linux minds the difference, and of
 # the libraries. Reading them across /mnt/c each time would be slow.
@@ -29,12 +29,13 @@ for d, _, files in os.walk(sys.argv[1]):
 PY
   touch "$cache/sdk/ok"
 fi
-if [ ! -f "$cache/lib/ok" ]; then
+have="$cache/lib/ok-$(echo "$libs" | md5sum | cut -c1-8)"
+if [ ! -f "$have" ]; then
   msvc="$(ls -d /mnt/c/Program\ Files/Microsoft\ Visual\ Studio/2022/*/VC/Tools/MSVC/*/lib/{x64,onecore/x64} 2>/dev/null | head -1 || true)"
   sdk="$(ls -d "$kits"/Lib/10.* | tail -1)"
   for l in $libs oldnames legacy_stdio_wide_specifiers onecore onecoreuap; do for d in "$msvc" "$sdk/um/x64" "$sdk/ucrt/x64"; do
     f="$(ls "$d" | grep -ix "$l.lib" || true)"; if [ -n "$f" ]; then cp -f "$d/$f" "$cache/lib/$l.lib"; fi; done; done
-  touch "$cache/lib/ok"
+  touch "$have"
 fi
 
 cd "$here"
@@ -47,9 +48,10 @@ for f in window shell; do
 done
 python3 tools/resources.py native "$work/app.res"
 wait
+# The Visual C++ part is linked in, because a new Windows does not have VCRUNTIME140.dll.
 cd "$work/ir"; flags="$(sed -n 's/^cflags: //p' MANIFEST.txt)"; export flags cache
 # Pieces that did not change are not compiled again.
 ls *.ll | xargs -P "$(nproc)" -I{} bash -c 'h=$cache/obj/$( (echo "$flags"; cat {}) | md5sum | cut -c1-32); [ -f $h ] || { clang -c $flags {} -o $h.$$ && mv $h.$$ $h; }; cp $h {}.obj'
-lld-link /nologo "/out:$work/out.exe" /subsystem:windows /entry:mainCRTStartup /nodefaultlib:libcmt /stack:8388608 /opt:ref /opt:safeicf /debug:none \
+lld-link /nologo "/out:$work/out.exe" /subsystem:windows /entry:mainCRTStartup /nodefaultlib:libucrt /nodefaultlib:msvcrt /nodefaultlib:vcruntime /stack:8388608 /opt:ref /opt:safeicf /debug:none \
   "/libpath:$cache/lib" *.obj "$work/window.obj" "$work/shell.obj" "$work/app.res" $(printf '%s.lib ' $libs)
 cp "$work/out.exe" "$out"; ls -la "$out"

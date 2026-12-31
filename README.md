@@ -2,13 +2,13 @@
 
 <p align="center">
 <b>Windows File Explorer took 91 seconds to copy 5,000 small files. This took 5.</b><br>
-A fast file manager in one 1.3 MB file, with the jobs you normally need a website for built in.
+A fast file manager in one 1.4 MB file, with the jobs you normally need a website for built in.
 </p>
 
 <p align="center">
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-b3121d"></a>
 <img alt="Windows 11" src="https://img.shields.io/badge/platform-Windows_11-b3121d">
-<img alt="1.3 MB" src="https://img.shields.io/badge/size-1.3_MB-b3121d">
+<img alt="1.4 MB" src="https://img.shields.io/badge/size-1.4_MB-b3121d">
 <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://img.shields.io/badge/written_in-Blood-b3121d"></a>
 </p>
 
@@ -36,7 +36,12 @@ takes it out again.
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-The program is not signed yet, so Windows may show a blue warning the first time.
+**Needs:** 64-bit Windows 11 and a processor with AVX2, which nearly every PC since about 2015 has.
+Windows 10 should work but has not been tried.
+
+**A blue "Windows protected your PC" box?** That is because the program is not signed yet. If you
+downloaded it from this page, choose *More info*, then *Run anyway*. The release lists a SHA-256
+checksum to compare, and you can also [build it yourself](#building-it).
 
 ## Benchmarks
 
